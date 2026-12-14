@@ -2,6 +2,8 @@
 import sqlite3
 import logging
 import math
+import json
+
 from contextlib import contextmanager
 from datetime import datetime, timezone
 
@@ -11,6 +13,7 @@ from config import (
     DATABASE_TIMEOUT_SECONDS,
     DATABASE_BUSY_TIMEOUT_MS,
 )
+
 
 logger = logging.getLogger(__name__)
 
@@ -50,7 +53,6 @@ def _required_text(value, max_length=512):
 
 
 def _table_columns(con, table_name):
-    """Restituisce le colonne di una tabella esistente."""
     rows = con.execute(
         f"PRAGMA table_info({table_name})"
     ).fetchall()
@@ -86,15 +88,22 @@ def utc_now():
 # ============================================================
 
 def get_connection():
-    if not _valid_number(DATABASE_TIMEOUT_SECONDS, 0):
-        raise RuntimeError("Invalid database timeout.")
+    if not _valid_number(
+        DATABASE_TIMEOUT_SECONDS,
+        0,
+    ):
+        raise RuntimeError(
+            "Invalid database timeout."
+        )
 
     if (
         isinstance(DATABASE_BUSY_TIMEOUT_MS, bool)
         or not isinstance(DATABASE_BUSY_TIMEOUT_MS, int)
         or DATABASE_BUSY_TIMEOUT_MS < 0
     ):
-        raise RuntimeError("Invalid database busy timeout.")
+        raise RuntimeError(
+            "Invalid database busy timeout."
+        )
 
     con = sqlite3.connect(
         str(DATABASE_PATH),
@@ -105,6 +114,7 @@ def get_connection():
     con.row_factory = sqlite3.Row
 
     con.execute("PRAGMA foreign_keys = ON")
+
     con.execute(
         f"PRAGMA busy_timeout = {DATABASE_BUSY_TIMEOUT_MS}"
     )
@@ -118,7 +128,9 @@ def database_transaction():
 
     try:
         con.execute("BEGIN IMMEDIATE")
+
         yield con
+
         con.commit()
 
     except Exception:
@@ -130,17 +142,24 @@ def database_transaction():
 
 
 # ============================================================
-# DATABASE INITIALIZATION AND MIGRATIONS
+# DATABASE INITIALIZATION
 # ============================================================
 
 def initialize_database():
 
-    if not _valid_number(INITIAL_CAPITAL_USD, 0):
+    if not _valid_number(
+        INITIAL_CAPITAL_USD,
+        0,
+    ):
         raise RuntimeError(
             "Invalid initial capital configuration."
         )
 
-    if float(INITIAL_CAPITAL_USD) <= 0:
+    initial_capital = float(
+        INITIAL_CAPITAL_USD
+    )
+
+    if initial_capital <= 0:
         raise RuntimeError(
             "Initial capital must be greater than zero."
         )
@@ -154,6 +173,10 @@ def initialize_database():
 
     with database_transaction() as con:
 
+        # ----------------------------------------------------
+        # PAPER ACCOUNT
+        # ----------------------------------------------------
+
         con.execute("""
             CREATE TABLE IF NOT EXISTS paper_account (
                 id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -165,6 +188,10 @@ def initialize_database():
                 updated_at TEXT NOT NULL
             )
         """)
+
+        # ----------------------------------------------------
+        # POSITIONS
+        # ----------------------------------------------------
 
         con.execute("""
             CREATE TABLE IF NOT EXISTS positions (
@@ -182,6 +209,10 @@ def initialize_database():
                 closed_at TEXT
             )
         """)
+
+        # ----------------------------------------------------
+        # TRADES
+        # ----------------------------------------------------
 
         con.execute("""
             CREATE TABLE IF NOT EXISTS trades (
@@ -202,6 +233,10 @@ def initialize_database():
             )
         """)
 
+        # ----------------------------------------------------
+        # MONITORED TRADERS
+        # ----------------------------------------------------
+
         con.execute("""
             CREATE TABLE IF NOT EXISTS monitored_traders (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -212,6 +247,10 @@ def initialize_database():
                 updated_at TEXT NOT NULL
             )
         """)
+
+        # ----------------------------------------------------
+        # DETECTED TRANSACTIONS
+        # ----------------------------------------------------
 
         con.execute("""
             CREATE TABLE IF NOT EXISTS detected_transactions (
@@ -226,6 +265,10 @@ def initialize_database():
             )
         """)
 
+        # ----------------------------------------------------
+        # TOKEN ANALYSIS
+        # ----------------------------------------------------
+
         con.execute("""
             CREATE TABLE IF NOT EXISTS token_analysis (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -237,6 +280,10 @@ def initialize_database():
                 analyzed_at TEXT NOT NULL
             )
         """)
+
+        # ----------------------------------------------------
+        # SYSTEM EVENTS
+        # ----------------------------------------------------
 
         con.execute("""
             CREATE TABLE IF NOT EXISTS system_events (
@@ -250,10 +297,9 @@ def initialize_database():
         """)
 
         # ----------------------------------------------------
-        # SAFE MIGRATIONS
+        # MIGRATIONS
         # ----------------------------------------------------
 
-        # Trader identity and attribution metadata.
         _add_column_if_missing(
             con,
             "monitored_traders",
@@ -275,7 +321,6 @@ def initialize_database():
             "TEXT",
         )
 
-        # Additional transaction information.
         _add_column_if_missing(
             con,
             "detected_transactions",
@@ -344,11 +389,6 @@ def initialize_database():
         """)
 
         con.execute("""
-            CREATE INDEX IF NOT EXISTS idx_detected_signature
-            ON detected_transactions(signature)
-        """)
-
-        con.execute("""
             CREATE INDEX IF NOT EXISTS idx_token_analysis_address
             ON token_analysis(token_address)
         """)
@@ -369,7 +409,7 @@ def initialize_database():
 
         now = utc_now()
 
-        # Never reset existing capital, cash or positions.
+        # INSERT OR IGNORE prevents resetting an existing account.
         con.execute("""
             INSERT OR IGNORE INTO paper_account (
                 id,
@@ -382,14 +422,14 @@ def initialize_database():
             )
             VALUES (1, ?, ?, 0, 0, ?, ?)
         """, (
-            float(INITIAL_CAPITAL_USD),
-            float(INITIAL_CAPITAL_USD),
+            initial_capital,
+            initial_capital,
             now,
             now,
         ))
 
     logger.info(
-        "Database initialized and migrations completed."
+        "Database initialized successfully."
     )
 
 
@@ -416,19 +456,19 @@ def get_account():
 def get_available_balance():
     account = get_account()
 
-    return (
-        float(account["cash_balance"])
-        if account else 0.0
-    )
+    if account is None:
+        return 0.0
+
+    return float(account["cash_balance"])
 
 
 def get_realized_pnl():
     account = get_account()
 
-    return (
-        float(account["realized_pnl"])
-        if account else 0.0
-    )
+    if account is None:
+        return 0.0
+
+    return float(account["realized_pnl"])
 
 
 # ============================================================
@@ -446,7 +486,10 @@ def get_open_positions():
             ORDER BY opened_at ASC
         """).fetchall()
 
-        return [dict(row) for row in rows]
+        return [
+            dict(row)
+            for row in rows
+        ]
 
     finally:
         con.close()
@@ -473,7 +516,10 @@ def get_open_exposure():
 
     try:
         row = con.execute("""
-            SELECT COALESCE(SUM(invested_usd), 0) AS exposure
+            SELECT COALESCE(
+                SUM(invested_usd),
+                0
+            ) AS exposure
             FROM positions
             WHERE status = 'OPEN'
         """).fetchone()
@@ -489,7 +535,10 @@ def get_unrealized_pnl():
 
     try:
         row = con.execute("""
-            SELECT COALESCE(SUM(unrealized_pnl), 0) AS pnl
+            SELECT COALESCE(
+                SUM(unrealized_pnl),
+                0
+            ) AS pnl
             FROM positions
             WHERE status = 'OPEN'
         """).fetchone()
@@ -526,38 +575,56 @@ def get_recent_trades(limit=20):
             LIMIT ?
         """, (limit,)).fetchall()
 
-        return [dict(row) for row in rows]
+        return [
+            dict(row)
+            for row in rows
+        ]
 
     finally:
         con.close()
-
-
+        
 # ============================================================
 # MONITORED TRADERS
 # ============================================================
 
-def get_monitored_traders():
+def get_monitored_traders(enabled_only=True):
     con = get_connection()
 
     try:
-        rows = con.execute("""
-            SELECT
-                id,
-                username,
-                wallet,
-                wallet AS wallet_address,
-                enabled,
-                wallet_verified,
-                attribution_status,
-                evidence_source,
-                created_at,
-                updated_at
-            FROM monitored_traders
-            WHERE enabled = 1
-            ORDER BY username ASC
-        """).fetchall()
+        if enabled_only:
+            rows = con.execute("""
+                SELECT
+                    username,
+                    wallet AS wallet_address,
+                    enabled,
+                    wallet_verified,
+                    attribution_status,
+                    evidence_source,
+                    created_at,
+                    updated_at
+                FROM monitored_traders
+                WHERE enabled = 1
+                ORDER BY username ASC
+            """).fetchall()
+        else:
+            rows = con.execute("""
+                SELECT
+                    username,
+                    wallet AS wallet_address,
+                    enabled,
+                    wallet_verified,
+                    attribution_status,
+                    evidence_source,
+                    created_at,
+                    updated_at
+                FROM monitored_traders
+                ORDER BY username ASC
+            """).fetchall()
 
-        return [dict(row) for row in rows]
+        return [
+            dict(row)
+            for row in rows
+        ]
 
     finally:
         con.close()
@@ -565,73 +632,116 @@ def get_monitored_traders():
 
 def update_trader_attribution(
     username,
-    wallet,
-    attribution_status,
+    wallet_address,
+    attribution_status="UNVERIFIED",
     evidence_source=None,
     wallet_verified=False,
 ):
     username = _required_text(username, 100)
-    wallet = _required_text(wallet, 64)
+    wallet_address = _required_text(wallet_address, 100)
     attribution_status = _required_text(
         attribution_status,
-        100,
+        50,
     )
 
-    if not username or not wallet or not attribution_status:
+    if not username or not wallet_address:
+        return False
+
+    if not attribution_status:
         return False
 
     if not isinstance(wallet_verified, bool):
         return False
 
-    if evidence_source is not None:
-        evidence_source = _required_text(
-            evidence_source,
-            500,
-        )
+    evidence_source = (
+        _required_text(evidence_source, 1000)
+        if evidence_source is not None
+        else None
+    )
 
-        if not evidence_source:
+    now = utc_now()
+
+    with database_transaction() as con:
+
+        existing = con.execute("""
+            SELECT username
+            FROM monitored_traders
+            WHERE wallet = ?
+              AND username != ?
+        """, (
+            wallet_address,
+            username,
+        )).fetchone()
+
+        if existing:
             return False
 
-    # A verification flag must never be inferred from format alone.
-    try:
-        with database_transaction() as con:
-            cursor = con.execute("""
-                UPDATE monitored_traders
-                SET attribution_status = ?,
-                    evidence_source = ?,
-                    wallet_verified = ?,
-                    updated_at = ?
-                WHERE username = ?
-                  AND wallet = ?
-            """, (
-                attribution_status,
-                evidence_source,
-                int(wallet_verified),
-                utc_now(),
+        con.execute("""
+            INSERT INTO monitored_traders (
                 username,
                 wallet,
-            ))
+                enabled,
+                created_at,
+                updated_at,
+                wallet_verified,
+                attribution_status,
+                evidence_source
+            )
+            VALUES (?, ?, 1, ?, ?, ?, ?, ?)
+            ON CONFLICT(username)
+            DO UPDATE SET
+                wallet = excluded.wallet,
+                wallet_verified = excluded.wallet_verified,
+                attribution_status = excluded.attribution_status,
+                evidence_source = excluded.evidence_source,
+                updated_at = excluded.updated_at
+        """, (
+            username,
+            wallet_address,
+            now,
+            now,
+            int(wallet_verified),
+            attribution_status,
+            evidence_source,
+        ))
 
-            return cursor.rowcount == 1
+    return True
 
-    except Exception:
-        logger.exception(
-            "Unable to update trader attribution"
-        )
+
+def set_trader_enabled(username, enabled):
+    username = _required_text(username, 100)
+
+    if not username or not isinstance(enabled, bool):
         return False
+
+    with database_transaction() as con:
+        cursor = con.execute("""
+            UPDATE monitored_traders
+            SET enabled = ?,
+                updated_at = ?
+            WHERE username = ?
+        """, (
+            int(enabled),
+            utc_now(),
+            username,
+        ))
+
+        return cursor.rowcount > 0
 
 
 # ============================================================
 # DETECTED TRANSACTIONS
 # ============================================================
 
-def transaction_already_seen(signature, wallet_address):
-
-    signature = _required_text(signature)
-    wallet_address = _required_text(wallet_address)
+def transaction_already_seen(
+    signature,
+    wallet_address,
+):
+    signature = _required_text(signature, 200)
+    wallet_address = _required_text(wallet_address, 100)
 
     if not signature or not wallet_address:
-        return False
+        return True
 
     con = get_connection()
 
@@ -661,38 +771,31 @@ def save_detected_transaction(
     trader_username=None,
     slot=None,
     block_time=None,
-    details_json=None,
+    details=None,
 ):
-
-    signature = _required_text(signature)
-    wallet_address = _required_text(wallet_address)
+    signature = _required_text(signature, 200)
+    wallet_address = _required_text(wallet_address, 100)
 
     if not signature or not wallet_address:
         return False
 
-    if token_address is not None:
-        token_address = _required_text(token_address)
+    token_address = (
+        _required_text(token_address, 100)
+        if token_address is not None
+        else None
+    )
 
-        if not token_address:
-            return False
+    transaction_type = (
+        _required_text(transaction_type, 30)
+        if transaction_type is not None
+        else None
+    )
 
-    if transaction_type is not None:
-        transaction_type = _required_text(
-            transaction_type,
-            max_length=50,
-        )
-
-        if not transaction_type:
-            return False
-
-    if trader_username is not None:
-        trader_username = _required_text(
-            trader_username,
-            max_length=100,
-        )
-
-        if not trader_username:
-            return False
+    trader_username = (
+        _required_text(trader_username, 100)
+        if trader_username is not None
+        else None
+    )
 
     if slot is not None:
         if (
@@ -710,45 +813,53 @@ def save_detected_transaction(
         ):
             return False
 
-    if details_json is not None:
-        if not isinstance(details_json, str):
+    details_json = None
+
+    if details is not None:
+        try:
+            details_json = json.dumps(
+                details,
+                allow_nan=False,
+                separators=(",", ":"),
+            )
+        except (TypeError, ValueError):
             return False
 
-    try:
-        with database_transaction() as con:
-            cursor = con.execute("""
-                INSERT OR IGNORE INTO detected_transactions (
-                    signature,
-                    wallet_address,
-                    token_address,
-                    transaction_type,
-                    processed,
-                    detected_at,
-                    trader_username,
-                    slot,
-                    block_time,
-                    details_json
-                )
-                VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?)
-            """, (
+        if len(details_json) > 50000:
+            return False
+
+    now = utc_now()
+
+    with database_transaction() as con:
+
+        cursor = con.execute("""
+            INSERT OR IGNORE INTO detected_transactions (
                 signature,
                 wallet_address,
                 token_address,
                 transaction_type,
-                utc_now(),
+                processed,
+                detected_at,
+                processed_at,
                 trader_username,
                 slot,
                 block_time,
-                details_json,
-            ))
+                details_json
+            )
+            VALUES (?, ?, ?, ?, 0, ?, NULL, ?, ?, ?, ?)
+        """, (
+            signature,
+            wallet_address,
+            token_address,
+            transaction_type,
+            now,
+            trader_username,
+            slot,
+            block_time,
+            details_json,
+        ))
 
-            return cursor.rowcount == 1
-
-    except Exception:
-        logger.exception(
-            "Unable to save detected transaction"
-        )
-        return False
+        return cursor.rowcount > 0
 
 
 def get_unprocessed_transactions(limit=100):
@@ -774,16 +885,35 @@ def get_unprocessed_transactions(limit=100):
             LIMIT ?
         """, (limit,)).fetchall()
 
-        return [dict(row) for row in rows]
+        results = []
+
+        for row in rows:
+            item = dict(row)
+
+            raw_details = item.get("details_json")
+
+            if raw_details:
+                try:
+                    item["details"] = json.loads(raw_details)
+                except (TypeError, ValueError):
+                    item["details"] = None
+            else:
+                item["details"] = None
+
+            results.append(item)
+
+        return results
 
     finally:
         con.close()
 
 
-def mark_transaction_processed(signature, wallet_address):
-
-    signature = _required_text(signature)
-    wallet_address = _required_text(wallet_address)
+def mark_transaction_processed(
+    signature,
+    wallet_address,
+):
+    signature = _required_text(signature, 200)
+    wallet_address = _required_text(wallet_address, 100)
 
     if not signature or not wallet_address:
         return False
@@ -796,14 +926,335 @@ def mark_transaction_processed(signature, wallet_address):
                 processed_at = ?
             WHERE signature = ?
               AND wallet_address = ?
-              AND processed = 0
         """, (
             utc_now(),
             signature,
             wallet_address,
         ))
 
-        return cursor.rowcount == 1
+        return cursor.rowcount > 0
 
 
-# ========================================================
+# ============================================================
+# TOKEN ANALYSIS
+# ============================================================
+
+def save_token_analysis(
+    token_address,
+    score,
+    decision,
+    risk_level=None,
+    analysis=None,
+):
+    token_address = _required_text(token_address, 100)
+    decision = _required_text(decision, 50)
+
+    if not token_address or not decision:
+        return False
+
+    if score is not None and not _valid_number(score):
+        return False
+
+    risk_level = (
+        _required_text(risk_level, 50)
+        if risk_level is not None
+        else None
+    )
+
+    analysis_json = None
+
+    if analysis is not None:
+        try:
+            analysis_json = json.dumps(
+                analysis,
+                allow_nan=False,
+                separators=(",", ":"),
+            )
+        except (TypeError, ValueError):
+            return False
+
+        if len(analysis_json) > 100000:
+            return False
+
+    with database_transaction() as con:
+        con.execute("""
+            INSERT INTO token_analysis (
+                token_address,
+                score,
+                decision,
+                risk_level,
+                analysis_json,
+                analyzed_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?)
+        """, (
+            token_address,
+            float(score) if score is not None else None,
+            decision,
+            risk_level,
+            analysis_json,
+            utc_now(),
+        ))
+
+    return True
+
+
+def get_recent_token_analyses(limit=50):
+
+    if isinstance(limit, bool):
+        limit = 50
+
+    try:
+        limit = int(limit)
+    except (TypeError, ValueError, OverflowError):
+        limit = 50
+
+    limit = max(1, min(limit, 500))
+
+    con = get_connection()
+
+    try:
+        rows = con.execute("""
+            SELECT *
+            FROM token_analysis
+            ORDER BY id DESC
+            LIMIT ?
+        """, (limit,)).fetchall()
+
+        results = []
+
+        for row in rows:
+            item = dict(row)
+
+            raw = item.get("analysis_json")
+
+            if raw:
+                try:
+                    item["analysis"] = json.loads(raw)
+                except (TypeError, ValueError):
+                    item["analysis"] = None
+            else:
+                item["analysis"] = None
+
+            results.append(item)
+
+        return results
+
+    finally:
+        con.close()
+
+
+# ============================================================
+# SYSTEM EVENTS
+# ============================================================
+
+def log_system_event(
+    level,
+    event_type,
+    message,
+    details=None,
+):
+    level = _required_text(level, 20)
+    event_type = _required_text(event_type, 100)
+    message = _required_text(message, 2000)
+
+    if not level or not event_type or not message:
+        return False
+
+    details_json = None
+
+    if details is not None:
+        try:
+            details_json = json.dumps(
+                details,
+                allow_nan=False,
+                separators=(",", ":"),
+            )
+        except (TypeError, ValueError):
+            return False
+
+        if len(details_json) > 50000:
+            return False
+
+    with database_transaction() as con:
+        con.execute("""
+            INSERT INTO system_events (
+                level,
+                event_type,
+                message,
+                details_json,
+                created_at
+            )
+            VALUES (?, ?, ?, ?, ?)
+        """, (
+            level.upper(),
+            event_type,
+            message,
+            details_json,
+            utc_now(),
+        ))
+
+    return True
+
+
+def get_recent_system_events(limit=50):
+
+    if isinstance(limit, bool):
+        limit = 50
+
+    try:
+        limit = int(limit)
+    except (TypeError, ValueError, OverflowError):
+        limit = 50
+
+    limit = max(1, min(limit, 500))
+
+    con = get_connection()
+
+    try:
+        rows = con.execute("""
+            SELECT *
+            FROM system_events
+            ORDER BY id DESC
+            LIMIT ?
+        """, (limit,)).fetchall()
+
+        results = []
+
+        for row in rows:
+            item = dict(row)
+
+            raw = item.get("details_json")
+
+            if raw:
+                try:
+                    item["details"] = json.loads(raw)
+                except (TypeError, ValueError):
+                    item["details"] = None
+            else:
+                item["details"] = None
+
+            results.append(item)
+
+        return results
+
+    finally:
+        con.close()
+
+
+# ============================================================
+# DATABASE STATUS
+# ============================================================
+
+def get_database_status():
+    con = get_connection()
+
+    try:
+        integrity = con.execute(
+            "PRAGMA quick_check"
+        ).fetchone()
+
+        account = con.execute("""
+            SELECT *
+            FROM paper_account
+            WHERE id = 1
+        """).fetchone()
+
+        table_names = {
+            row["name"]
+            for row in con.execute("""
+                SELECT name
+                FROM sqlite_master
+                WHERE type = 'table'
+            """).fetchall()
+        }
+
+        required_tables = {
+            "paper_account",
+            "positions",
+            "trades",
+            "monitored_traders",
+            "detected_transactions",
+            "token_analysis",
+            "system_events",
+        }
+
+        missing_tables = sorted(
+            required_tables - table_names
+        )
+
+        return {
+            "connected": True,
+            "integrity": (
+                integrity["quick_check"]
+                if integrity
+                else "UNKNOWN"
+            ),
+            "healthy": (
+                integrity is not None
+                and integrity["quick_check"] == "ok"
+                and not missing_tables
+                and account is not None
+            ),
+            "missing_tables": missing_tables,
+            "account_initialized": account is not None,
+            "database_path": str(DATABASE_PATH),
+        }
+
+    except sqlite3.Error as exc:
+        logger.exception(
+            "Database status check failed: %s",
+            exc,
+        )
+
+        return {
+            "connected": False,
+            "healthy": False,
+            "error": str(exc),
+        }
+
+    finally:
+        con.close()
+
+
+# ============================================================
+# DATABASE MAINTENANCE
+# ============================================================
+
+def cleanup_old_system_events(days=30):
+
+    if (
+        isinstance(days, bool)
+        or not isinstance(days, int)
+        or days < 1
+        or days > 3650
+    ):
+        return 0
+
+    with database_transaction() as con:
+        cursor = con.execute("""
+            DELETE FROM system_events
+            WHERE created_at < datetime(
+                'now',
+                ?
+            )
+        """, (
+            f"-{days} days",
+        ))
+
+        return cursor.rowcount
+
+
+def verify_database():
+    status = get_database_status()
+
+    if not status.get("healthy"):
+        logger.error(
+            "Database health check failed: %s",
+            status,
+        )
+
+        return False
+
+    return True
+                                 
