@@ -1,11 +1,16 @@
 
-import json
 import logging
-import os
+import math
 import time
 from collections import defaultdict
 
 import requests
+
+from config import (
+    SOLANA_RPC_URL,
+    MARKET_DATA_TIMEOUT_SECONDS,
+    MARKET_DATA_RETRY_COUNT,
+)
 
 from database import (
     get_monitored_traders,
@@ -13,7 +18,9 @@ from database import (
     save_detected_transaction,
     mark_transaction_processed,
 )
+
 from market_data import validate_token_address
+
 
 logger = logging.getLogger(__name__)
 
@@ -22,14 +29,13 @@ logger = logging.getLogger(__name__)
 # CONFIGURATION
 # ============================================================
 
-RPC_URL = os.getenv(
-    "SOLANA_RPC_URL",
-    "https://api.mainnet.solana.com",
-).strip()
+RPC_URL = SOLANA_RPC_URL
 
-REQUEST_TIMEOUT = 20
-MAX_RETRIES = 3
+REQUEST_TIMEOUT = MARKET_DATA_TIMEOUT_SECONDS
+MAX_RETRIES = MARKET_DATA_RETRY_COUNT
+
 SIGNATURE_LIMIT = 100
+MAX_TRANSACTION_DETAILS_LENGTH = 50000
 
 SESSION = requests.Session()
 
@@ -39,13 +45,80 @@ class SolanaRPCError(Exception):
 
 
 # ============================================================
+# VALIDATION
+# ============================================================
+
+def _valid_text(value, max_length=512):
+
+    if not isinstance(value, str):
+        return None
+
+    value = value.strip()
+
+    if not value or len(value) > max_length:
+        return None
+
+    return value
+
+
+def _valid_number(value):
+
+    if isinstance(value, bool):
+        return False
+
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+    return math.isfinite(number)
+
+
+def _token_amount(balance):
+
+    if not isinstance(balance, dict):
+        return None
+
+    try:
+        token_amount = balance["uiTokenAmount"]
+
+        if not isinstance(token_amount, dict):
+            return None
+
+        amount = token_amount.get("uiAmountString")
+
+        if amount is None:
+            amount = token_amount.get("uiAmount")
+
+        if not _valid_number(amount):
+            return None
+
+        value = float(amount)
+
+        if value < 0:
+            return None
+
+        return value
+
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return None
+
+
+# ============================================================
 # SOLANA RPC
 # ============================================================
 
 def rpc_call(method, params):
 
-    if not RPC_URL:
-        raise SolanaRPCError("Solana RPC URL is missing.")
+    if not isinstance(RPC_URL, str) or not RPC_URL.startswith("https://"):
+        raise SolanaRPCError(
+            "Invalid Solana RPC URL."
+        )
+
+    if not isinstance(method, str) or not method:
+        raise SolanaRPCError(
+            "Invalid RPC method."
+        )
 
     payload = {
         "jsonrpc": "2.0",
@@ -54,55 +127,81 @@ def rpc_call(method, params):
         "params": params,
     }
 
-    for attempt in range(MAX_RETRIES):
+    for attempt in range(MAX_RETRIES + 1):
 
         try:
+
             response = SESSION.post(
                 RPC_URL,
                 json=payload,
                 timeout=REQUEST_TIMEOUT,
             )
 
-            if response.status_code == 429:
-                time.sleep(2 ** attempt)
-                continue
+            try:
 
-            if response.status_code >= 500:
-                time.sleep(2 ** attempt)
-                continue
+                if response.status_code == 429:
+                    if attempt < MAX_RETRIES:
+                        time.sleep(min(2 ** attempt, 15))
+                        continue
 
-            response.raise_for_status()
+                    raise SolanaRPCError(
+                        "RPC rate limit exceeded."
+                    )
 
-            data = response.json()
+                if response.status_code >= 500:
 
-            if not isinstance(data, dict):
-                raise SolanaRPCError(
-                    "Invalid RPC response."
-                )
+                    if attempt < MAX_RETRIES:
+                        time.sleep(min(2 ** attempt, 15))
+                        continue
 
-            if data.get("error"):
-                raise SolanaRPCError(
-                    str(data["error"])
-                )
+                    raise SolanaRPCError(
+                        "Solana RPC server error."
+                    )
 
-            return data.get("result")
+                response.raise_for_status()
+
+                try:
+                    data = response.json()
+                except ValueError as exc:
+                    raise SolanaRPCError(
+                        "Invalid RPC JSON response."
+                    ) from exc
+
+                if not isinstance(data, dict):
+                    raise SolanaRPCError(
+                        "Invalid RPC response structure."
+                    )
+
+                if data.get("error"):
+                    raise SolanaRPCError(
+                        str(data["error"])
+                    )
+
+                if "result" not in data:
+                    raise SolanaRPCError(
+                        "RPC response has no result."
+                    )
+
+                return data["result"]
+
+            finally:
+                response.close()
 
         except SolanaRPCError:
             raise
 
-        except (
-            requests.RequestException,
-            ValueError,
-        ) as exc:
+        except requests.RequestException as exc:
 
-            if attempt == MAX_RETRIES - 1:
+            if attempt >= MAX_RETRIES:
                 raise SolanaRPCError(
                     str(exc)
                 ) from exc
 
-            time.sleep(2 ** attempt)
+            time.sleep(min(2 ** attempt, 15))
 
-    raise SolanaRPCError("RPC request failed.")
+    raise SolanaRPCError(
+        "RPC request failed."
+    )
 
 
 # ============================================================
@@ -111,7 +210,9 @@ def rpc_call(method, params):
 
 def get_wallet_signatures(wallet):
 
-    if not isinstance(wallet, str) or not wallet:
+    wallet = _valid_text(wallet, 100)
+
+    if not wallet:
         return []
 
     result = rpc_call(
@@ -144,7 +245,9 @@ def get_wallet_signatures(wallet):
 
 def get_transaction(signature):
 
-    if not isinstance(signature, str) or not signature:
+    signature = _valid_text(signature, 200)
+
+    if not signature:
         return None
 
     return rpc_call(
@@ -164,29 +267,11 @@ def get_transaction(signature):
 # TOKEN BALANCE PARSING
 # ============================================================
 
-def _token_amount(balance):
-
-    try:
-        amount = balance["uiTokenAmount"]["uiAmountString"]
-        value = float(amount)
-
-        if value < 0:
-            return None
-
-        return value
-
-    except (
-        KeyError,
-        TypeError,
-        ValueError,
-        OverflowError,
-    ):
-        return None
-
-
 def extract_wallet_token_changes(transaction, wallet):
 
-    if not isinstance(transaction, dict):
+    wallet = _valid_text(wallet, 100)
+
+    if not wallet or not isinstance(transaction, dict):
         return []
 
     meta = transaction.get("meta")
@@ -200,9 +285,12 @@ def extract_wallet_token_changes(transaction, wallet):
     pre = meta.get("preTokenBalances") or []
     post = meta.get("postTokenBalances") or []
 
-    balances = defaultdict(float)
+    if not isinstance(pre, list) or not isinstance(post, list):
+        return []
 
-    # Balances before the transaction.
+    balances = defaultdict(float)
+    invalid_mints = set()
+
     for entry in pre:
 
         if not isinstance(entry, dict):
@@ -214,10 +302,15 @@ def extract_wallet_token_changes(transaction, wallet):
         mint = entry.get("mint")
         amount = _token_amount(entry)
 
-        if mint and amount is not None:
-            balances[mint] -= amount
+        if not isinstance(mint, str):
+            continue
 
-    # Balances after the transaction.
+        if amount is None:
+            invalid_mints.add(mint)
+            continue
+
+        balances[mint] -= amount
+
     for entry in post:
 
         if not isinstance(entry, dict):
@@ -229,12 +322,21 @@ def extract_wallet_token_changes(transaction, wallet):
         mint = entry.get("mint")
         amount = _token_amount(entry)
 
-        if mint and amount is not None:
-            balances[mint] += amount
+        if not isinstance(mint, str):
+            continue
+
+        if amount is None:
+            invalid_mints.add(mint)
+            continue
+
+        balances[mint] += amount
 
     changes = []
 
     for mint, delta in balances.items():
+
+        if mint in invalid_mints:
+            continue
 
         if abs(delta) < 1e-12:
             continue
@@ -267,6 +369,7 @@ def persist_detected_transaction(
 ):
 
     username = trader.get("username")
+
     wallet = (
         trader.get("wallet")
         or trader.get("wallet_address")
@@ -283,46 +386,40 @@ def persist_detected_transaction(
     slot = signature_info.get("slot")
     block_time = signature_info.get("blockTime")
 
-    if not changes:
-
-        saved = save_detected_transaction(
-            signature=signature,
-            wallet_address=wallet,
-            transaction_type="NO_TOKEN_CHANGE",
-            trader_username=username,
-            slot=slot,
-            block_time=block_time,
-            details_json=json.dumps({
-                "classification": "NO_TOKEN_CHANGE",
-                "changes": [],
-            }),
-        )
-
-        if saved:
-            mark_transaction_processed(
-                signature,
-                wallet,
-            )
-
-        return saved
-
     details = {
-        "classification": "UNCONFIRMED_SWAP",
+        "classification": (
+            "UNCONFIRMED_SWAP"
+            if changes
+            else "NO_TOKEN_CHANGE"
+        ),
         "changes": changes,
     }
 
-    # One database record per wallet/signature.
-    # All token changes are stored together.
-    return save_detected_transaction(
+    transaction_type = (
+        "UNCONFIRMED_SWAP"
+        if changes
+        else "NO_TOKEN_CHANGE"
+    )
+
+    saved = save_detected_transaction(
         signature=signature,
         wallet_address=wallet,
         token_address=None,
-        transaction_type="UNCONFIRMED_SWAP",
+        transaction_type=transaction_type,
         trader_username=username,
         slot=slot,
         block_time=block_time,
-        details_json=json.dumps(details),
+        details=details,
     )
+
+    if saved and not changes:
+
+        mark_transaction_processed(
+            signature,
+            wallet,
+        )
+
+    return saved
 
 
 # ============================================================
@@ -330,6 +427,9 @@ def persist_detected_transaction(
 # ============================================================
 
 def scan_trader_wallet(trader):
+
+    if not isinstance(trader, dict):
+        return []
 
     username = trader.get("username")
 
@@ -345,21 +445,20 @@ def scan_trader_wallet(trader):
 
     signatures = get_wallet_signatures(wallet)
 
-    # Oldest first, within the returned batch.
+    # Oldest first within the current RPC batch.
     for item in reversed(signatures):
 
         signature = item["signature"]
 
-        # Avoid downloading already registered transactions.
         if transaction_already_seen(signature, wallet):
             continue
 
         try:
+
             transaction = get_transaction(signature)
 
             if transaction is None:
-                # The RPC may not have indexed it yet.
-                # Retry it during the next scan.
+                # Not indexed yet: retry on the next scan.
                 continue
 
             changes = extract_wallet_token_changes(
@@ -411,17 +510,34 @@ def scan_trader_wallet(trader):
 def scan_all_traders():
 
     traders = get_monitored_traders()
+
     results = []
 
     for trader in traders:
 
+        if not isinstance(trader, dict):
+            continue
+
         if not trader.get("enabled", True):
             continue
 
-        if not trader.get("wallet"):
+        wallet = (
+            trader.get("wallet")
+            or trader.get("wallet_address")
+        )
+
+        if not wallet:
+            continue
+
+        if not trader.get("wallet_verified", False):
+            logger.warning(
+                "Skipping unverified wallet for trader %s",
+                trader.get("username"),
+            )
             continue
 
         try:
+
             results.extend(
                 scan_trader_wallet(trader)
             )
@@ -461,5 +577,6 @@ def get_monitor_status():
         "classification": "UNCONFIRMED_SWAP",
         "swap_verification": False,
         "paper_execution": False,
+        "verified_wallets_required": True,
     }
     
