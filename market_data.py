@@ -54,6 +54,9 @@ def safe_integer(value, default=None):
     if number is None or number < 0:
         return default
 
+    if not number.is_integer():
+        return default
+
     return int(number)
 
 
@@ -100,9 +103,15 @@ def fetch_token_pairs(token_address):
 
                 break
 
+            # Gli errori HTTP permanenti non vengono ritentati.
             response.raise_for_status()
 
-            data = response.json()
+            try:
+                data = response.json()
+            except ValueError as exc:
+                raise RuntimeError(
+                    "DexScreener returned invalid JSON."
+                ) from exc
 
             if not isinstance(data, list):
                 raise ValueError(
@@ -110,6 +119,9 @@ def fetch_token_pairs(token_address):
                 )
 
             return data
+
+        except requests.HTTPError:
+            raise
 
         except requests.RequestException as exc:
             last_error = exc
@@ -124,6 +136,9 @@ def fetch_token_pairs(token_address):
         except ValueError:
             raise
 
+        except RuntimeError:
+            raise
+
         if attempt < MAX_RETRIES - 1:
             time.sleep(min(2 ** attempt, 5))
 
@@ -133,7 +148,14 @@ def fetch_token_pairs(token_address):
 
 
 def select_best_pair(pairs, token_address):
-    """Seleziona la pool più liquida tra quelle con dati essenziali validi."""
+    """
+    Seleziona la pool più liquida tra quelle con:
+    - token Solana corretto;
+    - prezzo valido;
+    - liquidità valida;
+    - volume 5m disponibile.
+    """
+
     if not isinstance(pairs, list):
         return None
 
@@ -141,6 +163,11 @@ def select_best_pair(pairs, token_address):
 
     for pair in pairs:
         if not isinstance(pair, dict):
+            continue
+
+        chain_id = pair.get("chainId")
+
+        if chain_id is not None and chain_id != "solana":
             continue
 
         base_token = pair.get("baseToken")
@@ -152,8 +179,12 @@ def select_best_pair(pairs, token_address):
             continue
 
         liquidity = pair.get("liquidity")
+        volume = pair.get("volume")
 
         if not isinstance(liquidity, dict):
+            continue
+
+        if not isinstance(volume, dict):
             continue
 
         liquidity_usd = safe_number(
@@ -164,10 +195,17 @@ def select_best_pair(pairs, token_address):
             pair.get("priceUsd")
         )
 
+        volume_5m = safe_number(
+            volume.get("m5")
+        )
+
         if liquidity_usd is None or liquidity_usd <= 0:
             continue
 
         if price_usd is None or price_usd <= 0:
+            continue
+
+        if volume_5m is None or volume_5m < 0:
             continue
 
         matching_pairs.append(
@@ -210,8 +248,18 @@ def normalize_pair(pair, token_address):
     if base_token.get("address") != token_address:
         return None
 
-    price_usd = safe_number(pair.get("priceUsd"))
-    liquidity_usd = safe_number(liquidity.get("usd"))
+    chain_id = pair.get("chainId")
+
+    if chain_id is not None and chain_id != "solana":
+        return None
+
+    price_usd = safe_number(
+        pair.get("priceUsd")
+    )
+
+    liquidity_usd = safe_number(
+        liquidity.get("usd")
+    )
 
     if price_usd is None or price_usd <= 0:
         return None
@@ -219,7 +267,6 @@ def normalize_pair(pair, token_address):
     if liquidity_usd is None or liquidity_usd <= 0:
         return None
 
-    # Missing data remains unknown, not an artificial zero.
     volume_5m = safe_number(volume.get("m5"))
     volume_1h = safe_number(volume.get("h1"))
     volume_24h = safe_number(volume.get("h24"))
@@ -227,6 +274,10 @@ def normalize_pair(pair, token_address):
     for value in (volume_5m, volume_1h, volume_24h):
         if value is not None and value < 0:
             return None
+
+    # Volume 5m è essenziale per l'analisi.
+    if volume_5m is None:
+        return None
 
     m5_transactions = transactions.get("m5") or {}
 
@@ -250,7 +301,6 @@ def normalize_pair(pair, token_address):
     if pair_created_at is not None and pair_created_at > 0:
         created_seconds = pair_created_at / 1000
 
-        # Reject implausible future pool timestamps.
         if created_seconds <= time.time() + 60:
             pool_age_seconds = max(
                 0,
@@ -266,13 +316,37 @@ def normalize_pair(pair, token_address):
     if fdv is not None and fdv < 0:
         fdv = None
 
+    symbol = base_token.get("symbol")
+    name = base_token.get("name")
+
+    if not isinstance(symbol, str) or not symbol.strip():
+        symbol = None
+
+    if not isinstance(name, str) or not name.strip():
+        name = None
+
+    pair_address = pair.get("pairAddress")
+
+    if not isinstance(pair_address, str):
+        pair_address = None
+
+    dex_id = pair.get("dexId")
+
+    if not isinstance(dex_id, str):
+        dex_id = None
+
+    url = pair.get("url")
+
+    if not isinstance(url, str):
+        url = None
+
     return {
         "source": "DEXSCREENER",
         "network": "SOLANA",
         "token_address": token_address,
 
-        "symbol": base_token.get("symbol"),
-        "name": base_token.get("name"),
+        "symbol": symbol,
+        "name": name,
 
         "price_usd": price_usd,
         "liquidity_usd": liquidity_usd,
@@ -289,14 +363,15 @@ def normalize_pair(pair, token_address):
 
         "pool_age_seconds": pool_age_seconds,
 
-        "pair_address": pair.get("pairAddress"),
-        "dex_id": pair.get("dexId"),
+        "pair_address": pair_address,
+        "dex_id": dex_id,
         "quote_symbol": quote_token.get("symbol"),
-        "url": pair.get("url"),
+        "url": url,
 
         "fetched_at": time.time(),
 
-        # Market data alone never authorizes a purchase.
+        # I dati di mercato non autorizzano mai
+        # autonomamente l'apertura di una posizione.
         "data_complete": False,
     }
 
@@ -362,9 +437,18 @@ def get_multiple_tokens_market_data(token_addresses):
         return results
 
     for token_address in token_addresses:
-        results[token_address] = get_token_market_data(
-            token_address
-        )
+        try:
+            if not isinstance(token_address, str):
+                continue
+
+            results[token_address] = get_token_market_data(
+                token_address
+            )
+
+        except Exception:
+            logger.exception(
+                "Failed to process market data for token."
+            )
 
     return results
 
