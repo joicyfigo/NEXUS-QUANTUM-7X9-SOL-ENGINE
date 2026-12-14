@@ -1,0 +1,59 @@
+
+name: NEXUS QUANTUM PAPER BOT
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "*/15 * * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nexus-quantum-paper
+  cancel-in-progress: false
+
+jobs:
+  run-bot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+
+    steps:
+      - name: Scarica repository
+        uses: actions/checkout@v4
+
+      - name: Configura Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Installa dipendenze
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Ripristina database
+        uses: actions/cache@v4
+        with:
+          path: data/
+          key: nexus-paper-${{ github.ref_name }}-${{ github.run_id }}
+          restore-keys: |
+            nexus-paper-${{ github.ref_name }}-
+
+      - name: Controlla configurazione
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          ADMIN_USER_ID: ${{ secrets.ADMIN_USER_ID }}
+        run: |
+          test -n "$BOT_TOKEN" || (echo "Manca BOT_TOKEN" && exit 1)
+          test -n "$ADMIN_USER_ID" || (echo "Manca ADMIN_USER_ID" && exit 1)
+          test -f main.py || (echo "main.py non trovato" && exit 1)
+
+      - name: Avvia NEXUS QUANTUM
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          ADMIN_USER_ID: ${{ secrets.ADMIN_USER_ID }}
+          PYTHONUNBUFFERED: "1"
+        run: python -u main.py
