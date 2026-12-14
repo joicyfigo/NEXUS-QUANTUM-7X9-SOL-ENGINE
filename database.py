@@ -49,6 +49,30 @@ def _required_text(value, max_length=512):
     return value
 
 
+def _table_columns(con, table_name):
+    """Restituisce le colonne di una tabella esistente."""
+    rows = con.execute(
+        f"PRAGMA table_info({table_name})"
+    ).fetchall()
+
+    return {row["name"] for row in rows}
+
+
+def _add_column_if_missing(
+    con,
+    table_name,
+    column_name,
+    column_definition,
+):
+    columns = _table_columns(con, table_name)
+
+    if column_name not in columns:
+        con.execute(
+            f"ALTER TABLE {table_name} "
+            f"ADD COLUMN {column_name} {column_definition}"
+        )
+
+
 # ============================================================
 # TIME
 # ============================================================
@@ -106,16 +130,20 @@ def database_transaction():
 
 
 # ============================================================
-# DATABASE INITIALIZATION
+# DATABASE INITIALIZATION AND MIGRATIONS
 # ============================================================
 
 def initialize_database():
 
     if not _valid_number(INITIAL_CAPITAL_USD, 0):
-        raise RuntimeError("Invalid initial capital configuration.")
+        raise RuntimeError(
+            "Invalid initial capital configuration."
+        )
 
     if float(INITIAL_CAPITAL_USD) <= 0:
-        raise RuntimeError("Initial capital must be greater than zero.")
+        raise RuntimeError(
+            "Initial capital must be greater than zero."
+        )
 
     con = get_connection()
 
@@ -221,7 +249,64 @@ def initialize_database():
             )
         """)
 
+        # ----------------------------------------------------
+        # SAFE MIGRATIONS
+        # ----------------------------------------------------
+
+        # Trader identity and attribution metadata.
+        _add_column_if_missing(
+            con,
+            "monitored_traders",
+            "wallet_verified",
+            "INTEGER NOT NULL DEFAULT 0",
+        )
+
+        _add_column_if_missing(
+            con,
+            "monitored_traders",
+            "attribution_status",
+            "TEXT NOT NULL DEFAULT 'UNVERIFIED'",
+        )
+
+        _add_column_if_missing(
+            con,
+            "monitored_traders",
+            "evidence_source",
+            "TEXT",
+        )
+
+        # Additional transaction information.
+        _add_column_if_missing(
+            con,
+            "detected_transactions",
+            "trader_username",
+            "TEXT",
+        )
+
+        _add_column_if_missing(
+            con,
+            "detected_transactions",
+            "slot",
+            "INTEGER",
+        )
+
+        _add_column_if_missing(
+            con,
+            "detected_transactions",
+            "block_time",
+            "INTEGER",
+        )
+
+        _add_column_if_missing(
+            con,
+            "detected_transactions",
+            "details_json",
+            "TEXT",
+        )
+
+        # ----------------------------------------------------
         # INDEXES
+        # ----------------------------------------------------
 
         con.execute("""
             CREATE INDEX IF NOT EXISTS idx_positions_status
@@ -259,6 +344,11 @@ def initialize_database():
         """)
 
         con.execute("""
+            CREATE INDEX IF NOT EXISTS idx_detected_signature
+            ON detected_transactions(signature)
+        """)
+
+        con.execute("""
             CREATE INDEX IF NOT EXISTS idx_token_analysis_address
             ON token_analysis(token_address)
         """)
@@ -268,11 +358,18 @@ def initialize_database():
             ON system_events(created_at)
         """)
 
+        con.execute("""
+            CREATE INDEX IF NOT EXISTS idx_traders_enabled
+            ON monitored_traders(enabled)
+        """)
+
+        # ----------------------------------------------------
+        # INITIAL PAPER ACCOUNT
+        # ----------------------------------------------------
+
         now = utc_now()
 
-        # Initialize account only once.
-        # Existing balances and positions are never reset.
-
+        # Never reset existing capital, cash or positions.
         con.execute("""
             INSERT OR IGNORE INTO paper_account (
                 id,
@@ -291,7 +388,9 @@ def initialize_database():
             now,
         ))
 
-    logger.info("Database initialized successfully.")
+    logger.info(
+        "Database initialized and migrations completed."
+    )
 
 
 # ============================================================
@@ -448,6 +547,9 @@ def get_monitored_traders():
                 wallet,
                 wallet AS wallet_address,
                 enabled,
+                wallet_verified,
+                attribution_status,
+                evidence_source,
                 created_at,
                 updated_at
             FROM monitored_traders
@@ -459,6 +561,64 @@ def get_monitored_traders():
 
     finally:
         con.close()
+
+
+def update_trader_attribution(
+    username,
+    wallet,
+    attribution_status,
+    evidence_source=None,
+    wallet_verified=False,
+):
+    username = _required_text(username, 100)
+    wallet = _required_text(wallet, 64)
+    attribution_status = _required_text(
+        attribution_status,
+        100,
+    )
+
+    if not username or not wallet or not attribution_status:
+        return False
+
+    if not isinstance(wallet_verified, bool):
+        return False
+
+    if evidence_source is not None:
+        evidence_source = _required_text(
+            evidence_source,
+            500,
+        )
+
+        if not evidence_source:
+            return False
+
+    # A verification flag must never be inferred from format alone.
+    try:
+        with database_transaction() as con:
+            cursor = con.execute("""
+                UPDATE monitored_traders
+                SET attribution_status = ?,
+                    evidence_source = ?,
+                    wallet_verified = ?,
+                    updated_at = ?
+                WHERE username = ?
+                  AND wallet = ?
+            """, (
+                attribution_status,
+                evidence_source,
+                int(wallet_verified),
+                utc_now(),
+                username,
+                wallet,
+            ))
+
+            return cursor.rowcount == 1
+
+    except Exception:
+        logger.exception(
+            "Unable to update trader attribution"
+        )
+        return False
 
 
 # ============================================================
@@ -498,6 +658,10 @@ def save_detected_transaction(
     wallet_address,
     token_address=None,
     transaction_type=None,
+    trader_username=None,
+    slot=None,
+    block_time=None,
+    details_json=None,
 ):
 
     signature = _required_text(signature)
@@ -521,27 +685,99 @@ def save_detected_transaction(
         if not transaction_type:
             return False
 
-    with database_transaction() as con:
+    if trader_username is not None:
+        trader_username = _required_text(
+            trader_username,
+            max_length=100,
+        )
 
-        cursor = con.execute("""
-            INSERT OR IGNORE INTO detected_transactions (
+        if not trader_username:
+            return False
+
+    if slot is not None:
+        if (
+            isinstance(slot, bool)
+            or not isinstance(slot, int)
+            or slot < 0
+        ):
+            return False
+
+    if block_time is not None:
+        if (
+            isinstance(block_time, bool)
+            or not isinstance(block_time, int)
+            or block_time < 0
+        ):
+            return False
+
+    if details_json is not None:
+        if not isinstance(details_json, str):
+            return False
+
+    try:
+        with database_transaction() as con:
+            cursor = con.execute("""
+                INSERT OR IGNORE INTO detected_transactions (
+                    signature,
+                    wallet_address,
+                    token_address,
+                    transaction_type,
+                    processed,
+                    detected_at,
+                    trader_username,
+                    slot,
+                    block_time,
+                    details_json
+                )
+                VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?)
+            """, (
                 signature,
                 wallet_address,
                 token_address,
                 transaction_type,
-                processed,
-                detected_at
-            )
-            VALUES (?, ?, ?, ?, 0, ?)
-        """, (
-            signature,
-            wallet_address,
-            token_address,
-            transaction_type,
-            utc_now(),
-        ))
+                utc_now(),
+                trader_username,
+                slot,
+                block_time,
+                details_json,
+            ))
 
-        return cursor.rowcount == 1
+            return cursor.rowcount == 1
+
+    except Exception:
+        logger.exception(
+            "Unable to save detected transaction"
+        )
+        return False
+
+
+def get_unprocessed_transactions(limit=100):
+
+    if isinstance(limit, bool):
+        limit = 100
+
+    try:
+        limit = int(limit)
+    except (TypeError, ValueError, OverflowError):
+        limit = 100
+
+    limit = max(1, min(limit, 1000))
+
+    con = get_connection()
+
+    try:
+        rows = con.execute("""
+            SELECT *
+            FROM detected_transactions
+            WHERE processed = 0
+            ORDER BY detected_at ASC
+            LIMIT ?
+        """, (limit,)).fetchall()
+
+        return [dict(row) for row in rows]
+
+    finally:
+        con.close()
 
 
 def mark_transaction_processed(signature, wallet_address):
@@ -570,167 +806,4 @@ def mark_transaction_processed(signature, wallet_address):
         return cursor.rowcount == 1
 
 
-# ============================================================
-# TOKEN ANALYSIS
-# ============================================================
-
-def save_token_analysis(
-    token_address,
-    score,
-    decision,
-    risk_level=None,
-    analysis_json=None,
-):
-
-    token_address = _required_text(token_address)
-    decision = _required_text(decision, max_length=50)
-
-    if not token_address or not decision:
-        raise ValueError("Invalid token analysis data.")
-
-    if score is not None and not _valid_number(score, 0):
-        raise ValueError("Invalid token analysis score.")
-
-    if risk_level is not None:
-        risk_level = _required_text(
-            risk_level,
-            max_length=50,
-        )
-
-        if not risk_level:
-            raise ValueError("Invalid risk level.")
-
-    if analysis_json is not None:
-        if not isinstance(analysis_json, str):
-            raise ValueError("analysis_json must be a string.")
-
-    with database_transaction() as con:
-
-        con.execute("""
-            INSERT INTO token_analysis (
-                token_address,
-                score,
-                decision,
-                risk_level,
-                analysis_json,
-                analyzed_at
-            )
-            VALUES (?, ?, ?, ?, ?, ?)
-        """, (
-            token_address,
-            float(score) if score is not None else None,
-            decision,
-            risk_level,
-            analysis_json,
-            utc_now(),
-        ))
-
-
-# ============================================================
-# SYSTEM EVENTS
-# ============================================================
-
-def log_event(
-    level,
-    event_type,
-    message,
-    details_json=None,
-):
-
-    level = _required_text(level, max_length=20)
-    event_type = _required_text(event_type, max_length=100)
-    message = _required_text(message, max_length=2000)
-
-    if not level or not event_type or not message:
-        raise ValueError("Invalid system event data.")
-
-    if details_json is not None:
-        if not isinstance(details_json, str):
-            raise ValueError("details_json must be a string.")
-
-    with database_transaction() as con:
-
-        con.execute("""
-            INSERT INTO system_events (
-                level,
-                event_type,
-                message,
-                details_json,
-                created_at
-            )
-            VALUES (?, ?, ?, ?, ?)
-        """, (
-            level,
-            event_type,
-            message,
-            details_json,
-            utc_now(),
-        ))
-
-
-# ============================================================
-# DATABASE STATUS
-# ============================================================
-
-def get_database_status():
-
-    con = get_connection()
-
-    try:
-        con.execute("SELECT 1")
-
-        account = con.execute("""
-            SELECT
-                cash_balance,
-                initial_capital,
-                realized_pnl,
-                total_fees
-            FROM paper_account
-            WHERE id = 1
-        """).fetchone()
-
-        positions = con.execute("""
-            SELECT COUNT(*) AS total
-            FROM positions
-            WHERE status = 'OPEN'
-        """).fetchone()
-
-        traders = con.execute("""
-            SELECT COUNT(*) AS total
-            FROM monitored_traders
-            WHERE enabled = 1
-        """).fetchone()
-
-        detected = con.execute("""
-            SELECT COUNT(*) AS total
-            FROM detected_transactions
-            WHERE processed = 0
-        """).fetchone()
-
-        return {
-            "connected": True,
-            "account_initialized": account is not None,
-            "cash_balance": (
-                float(account["cash_balance"])
-                if account else None
-            ),
-            "initial_capital": (
-                float(account["initial_capital"])
-                if account else None
-            ),
-            "realized_pnl": (
-                float(account["realized_pnl"])
-                if account else None
-            ),
-            "total_fees": (
-                float(account["total_fees"])
-                if account else None
-            ),
-            "open_positions": int(positions["total"]),
-            "enabled_traders": int(traders["total"]),
-            "unprocessed_transactions": int(detected["total"]),
-        }
-
-    finally:
-        con.close()
-        
+# ========================================================
