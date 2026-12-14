@@ -1,9 +1,9 @@
 
 import logging
 import math
-import re
 import time
 
+import base58
 import requests
 
 logger = logging.getLogger(__name__)
@@ -12,20 +12,31 @@ DEXSCREENER_BASE_URL = "https://api.dexscreener.com"
 REQUEST_TIMEOUT = 15
 MAX_RETRIES = 3
 
-BASE58_PATTERN = re.compile(r"^[1-9A-HJ-NP-Za-km-z]{32,44}$")
+RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
 
 
 def validate_token_address(token_address):
+    """Verifica che l'indirizzo sia una Solana public key valida."""
     if not isinstance(token_address, str):
         return False
 
     token_address = token_address.strip()
 
-    return bool(BASE58_PATTERN.fullmatch(token_address))
+    if not token_address or len(token_address) > 44:
+        return False
+
+    try:
+        decoded = base58.b58decode(token_address)
+        return len(decoded) == 32
+    except (ValueError, TypeError):
+        return False
 
 
 def safe_number(value, default=None):
     try:
+        if value is None or isinstance(value, bool):
+            return default
+
         number = float(value)
 
         if not math.isfinite(number):
@@ -33,8 +44,17 @@ def safe_number(value, default=None):
 
         return number
 
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
+
+
+def safe_integer(value, default=None):
+    number = safe_number(value)
+
+    if number is None or number < 0:
+        return default
+
+    return int(number)
 
 
 def fetch_token_pairs(token_address):
@@ -48,7 +68,7 @@ def fetch_token_pairs(token_address):
 
     headers = {
         "Accept": "application/json",
-        "User-Agent": "NEXUS-QUANTUM-PAPER/1.0",
+        "User-Agent": "NEXUS-QUANTUM-PAPER/2.0",
     }
 
     last_error = None
@@ -61,14 +81,24 @@ def fetch_token_pairs(token_address):
                 timeout=REQUEST_TIMEOUT,
             )
 
-            if response.status_code == 429:
-                wait_time = min(2 ** attempt, 10)
-                logger.warning(
-                    "DexScreener rate limit. Retry in %s seconds.",
-                    wait_time,
+            if response.status_code in RETRYABLE_STATUS_CODES:
+                last_error = RuntimeError(
+                    f"DexScreener HTTP {response.status_code}"
                 )
-                time.sleep(wait_time)
-                continue
+
+                if attempt < MAX_RETRIES - 1:
+                    wait_time = min(2 ** attempt, 10)
+
+                    logger.warning(
+                        "DexScreener HTTP %s. Retry in %s seconds.",
+                        response.status_code,
+                        wait_time,
+                    )
+
+                    time.sleep(wait_time)
+                    continue
+
+                break
 
             response.raise_for_status()
 
@@ -83,6 +113,7 @@ def fetch_token_pairs(token_address):
 
         except requests.RequestException as exc:
             last_error = exc
+
             logger.warning(
                 "DexScreener request failed (%s/%s): %s",
                 attempt + 1,
@@ -102,6 +133,7 @@ def fetch_token_pairs(token_address):
 
 
 def select_best_pair(pairs, token_address):
+    """Seleziona la pool più liquida tra quelle con dati essenziali validi."""
     if not isinstance(pairs, list):
         return None
 
@@ -111,28 +143,31 @@ def select_best_pair(pairs, token_address):
         if not isinstance(pair, dict):
             continue
 
-        base_token = pair.get("baseToken") or {}
+        base_token = pair.get("baseToken")
 
         if not isinstance(base_token, dict):
             continue
 
-        # We only accept the token as the base asset.
-        # This avoids interpreting the quote asset's price
-        # as the target token's USD price.
         if base_token.get("address") != token_address:
             continue
 
-        liquidity = pair.get("liquidity") or {}
+        liquidity = pair.get("liquidity")
 
         if not isinstance(liquidity, dict):
             continue
 
         liquidity_usd = safe_number(
-            liquidity.get("usd"),
-            0.0,
+            liquidity.get("usd")
+        )
+
+        price_usd = safe_number(
+            pair.get("priceUsd")
         )
 
         if liquidity_usd is None or liquidity_usd <= 0:
+            continue
+
+        if price_usd is None or price_usd <= 0:
             continue
 
         matching_pairs.append(
@@ -160,95 +195,108 @@ def normalize_pair(pair, token_address):
     volume = pair.get("volume") or {}
     transactions = pair.get("txns") or {}
 
+    if not all(
+        isinstance(item, dict)
+        for item in (
+            base_token,
+            quote_token,
+            liquidity,
+            volume,
+            transactions,
+        )
+    ):
+        return None
+
     if base_token.get("address") != token_address:
         return None
 
     price_usd = safe_number(pair.get("priceUsd"))
-    liquidity_usd = safe_number(
-        liquidity.get("usd"),
-        0.0,
-    )
-
-    volume_5m = safe_number(
-        volume.get("m5"),
-        0.0,
-    )
-
-    volume_1h = safe_number(
-        volume.get("h1"),
-        0.0,
-    )
-
-    volume_24h = safe_number(
-        volume.get("h24"),
-        0.0,
-    )
+    liquidity_usd = safe_number(liquidity.get("usd"))
 
     if price_usd is None or price_usd <= 0:
         return None
 
-    if liquidity_usd is None or liquidity_usd < 0:
+    if liquidity_usd is None or liquidity_usd <= 0:
         return None
 
-    if volume_5m is None or volume_5m < 0:
-        return None
+    # Missing data remains unknown, not an artificial zero.
+    volume_5m = safe_number(volume.get("m5"))
+    volume_1h = safe_number(volume.get("h1"))
+    volume_24h = safe_number(volume.get("h24"))
 
-    if volume_1h is None or volume_1h < 0:
-        return None
-
-    if volume_24h is None or volume_24h < 0:
-        return None
+    for value in (volume_5m, volume_1h, volume_24h):
+        if value is not None and value < 0:
+            return None
 
     m5_transactions = transactions.get("m5") or {}
 
-    buys_5m = int(
-        safe_number(m5_transactions.get("buys"), 0)
+    if not isinstance(m5_transactions, dict):
+        m5_transactions = {}
+
+    buys_5m = safe_integer(
+        m5_transactions.get("buys")
     )
 
-    sells_5m = int(
-        safe_number(m5_transactions.get("sells"), 0)
+    sells_5m = safe_integer(
+        m5_transactions.get("sells")
     )
 
-    pair_created_at = pair.get("pairCreatedAt")
+    pair_created_at = safe_number(
+        pair.get("pairCreatedAt")
+    )
 
     pool_age_seconds = None
 
-    if pair_created_at:
-        created_ms = safe_number(pair_created_at)
+    if pair_created_at is not None and pair_created_at > 0:
+        created_seconds = pair_created_at / 1000
 
-        if created_ms is not None:
+        # Reject implausible future pool timestamps.
+        if created_seconds <= time.time() + 60:
             pool_age_seconds = max(
                 0,
-                int(time.time() - created_ms / 1000),
+                int(time.time() - created_seconds),
             )
 
     market_cap = safe_number(pair.get("marketCap"))
     fdv = safe_number(pair.get("fdv"))
 
+    if market_cap is not None and market_cap < 0:
+        market_cap = None
+
+    if fdv is not None and fdv < 0:
+        fdv = None
+
     return {
         "source": "DEXSCREENER",
         "network": "SOLANA",
         "token_address": token_address,
+
         "symbol": base_token.get("symbol"),
         "name": base_token.get("name"),
+
         "price_usd": price_usd,
         "liquidity_usd": liquidity_usd,
+
         "volume_5m_usd": volume_5m,
         "volume_1h_usd": volume_1h,
         "volume_24h_usd": volume_24h,
+
         "buys_5m": buys_5m,
         "sells_5m": sells_5m,
+
         "market_cap_usd": market_cap,
         "fdv_usd": fdv,
+
         "pool_age_seconds": pool_age_seconds,
+
         "pair_address": pair.get("pairAddress"),
         "dex_id": pair.get("dexId"),
         "quote_symbol": quote_token.get("symbol"),
         "url": pair.get("url"),
+
         "fetched_at": time.time(),
 
-        # Market data alone is never sufficient
-        # to authorize a simulated purchase.
+        # Market data alone never authorizes a purchase.
         "data_complete": False,
     }
 
@@ -310,6 +358,9 @@ def get_token_market_data(token_address):
 def get_multiple_tokens_market_data(token_addresses):
     results = {}
 
+    if not isinstance(token_addresses, (list, tuple, set)):
+        return results
+
     for token_address in token_addresses:
         results[token_address] = get_token_market_data(
             token_address
@@ -322,8 +373,10 @@ def get_market_data_status():
     return {
         "provider": "DEXSCREENER",
         "network": "SOLANA",
-        "available": True,
+        "configured": True,
+        "available": None,
+        "connection_verified": False,
         "automatic_buy_authorization": False,
         "data_complete": False,
-      }
-  
+    }
+    
