@@ -24,31 +24,37 @@ def get_connection():
         timeout=DATABASE_TIMEOUT_SECONDS,
         isolation_level=None,
     )
+
     con.row_factory = sqlite3.Row
     con.execute("PRAGMA foreign_keys = ON")
     con.execute(
-        f"PRAGMA busy_timeout = {DATABASE_BUSY_TIMEOUT_MS}"
+        f"PRAGMA busy_timeout = {int(DATABASE_BUSY_TIMEOUT_MS)}"
     )
+
     return con
 
 
 @contextmanager
 def database_transaction():
     con = get_connection()
+
     try:
         con.execute("BEGIN IMMEDIATE")
         yield con
         con.commit()
+
     except Exception:
         con.rollback()
         raise
+
     finally:
         con.close()
 
 
 def initialize_database():
-    # WAL deve essere attivato fuori dalla transazione.
+
     con = get_connection()
+
     try:
         con.execute("PRAGMA journal_mode = WAL")
     finally:
@@ -108,7 +114,7 @@ def initialize_database():
             CREATE TABLE IF NOT EXISTS monitored_traders (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 username TEXT NOT NULL UNIQUE,
-                wallet_address TEXT UNIQUE,
+                wallet TEXT UNIQUE,
                 enabled INTEGER NOT NULL DEFAULT 1,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
@@ -166,6 +172,11 @@ def initialize_database():
             ON detected_transactions(processed)
         """)
 
+        con.execute("""
+            CREATE INDEX IF NOT EXISTS idx_detected_wallet
+            ON detected_transactions(wallet_address)
+        """)
+
         now = utc_now()
 
         con.execute("""
@@ -191,6 +202,7 @@ def initialize_database():
 
 def get_account():
     con = get_connection()
+
     try:
         row = con.execute("""
             SELECT *
@@ -199,22 +211,32 @@ def get_account():
         """).fetchone()
 
         return dict(row) if row else None
+
     finally:
         con.close()
 
 
 def get_available_balance():
     account = get_account()
-    return float(account["cash_balance"]) if account else 0.0
+
+    return (
+        float(account["cash_balance"])
+        if account else 0.0
+    )
 
 
 def get_realized_pnl():
     account = get_account()
-    return float(account["realized_pnl"]) if account else 0.0
+
+    return (
+        float(account["realized_pnl"])
+        if account else 0.0
+    )
 
 
 def get_open_positions():
     con = get_connection()
+
     try:
         rows = con.execute("""
             SELECT *
@@ -224,12 +246,14 @@ def get_open_positions():
         """).fetchall()
 
         return [dict(row) for row in rows]
+
     finally:
         con.close()
 
 
 def get_open_position_count():
     con = get_connection()
+
     try:
         row = con.execute("""
             SELECT COUNT(*) AS total
@@ -238,12 +262,14 @@ def get_open_position_count():
         """).fetchone()
 
         return int(row["total"])
+
     finally:
         con.close()
 
 
 def get_open_exposure():
     con = get_connection()
+
     try:
         row = con.execute("""
             SELECT COALESCE(SUM(invested_usd), 0) AS exposure
@@ -252,12 +278,14 @@ def get_open_exposure():
         """).fetchone()
 
         return float(row["exposure"])
+
     finally:
         con.close()
 
 
 def get_unrealized_pnl():
     con = get_connection()
+
     try:
         row = con.execute("""
             SELECT COALESCE(SUM(unrealized_pnl), 0) AS pnl
@@ -266,6 +294,7 @@ def get_unrealized_pnl():
         """).fetchone()
 
         return float(row["pnl"])
+
     finally:
         con.close()
 
@@ -274,6 +303,7 @@ def get_recent_trades(limit=20):
     limit = max(1, min(int(limit), 500))
 
     con = get_connection()
+
     try:
         rows = con.execute("""
             SELECT *
@@ -283,27 +313,38 @@ def get_recent_trades(limit=20):
         """, (limit,)).fetchall()
 
         return [dict(row) for row in rows]
+
     finally:
         con.close()
 
 
 def get_monitored_traders():
     con = get_connection()
+
     try:
         rows = con.execute("""
-            SELECT *
+            SELECT
+                id,
+                username,
+                wallet,
+                wallet AS wallet_address,
+                enabled,
+                created_at,
+                updated_at
             FROM monitored_traders
             WHERE enabled = 1
             ORDER BY username ASC
         """).fetchall()
 
         return [dict(row) for row in rows]
+
     finally:
         con.close()
 
 
 def transaction_already_seen(signature, wallet_address):
     con = get_connection()
+
     try:
         row = con.execute("""
             SELECT 1
@@ -311,9 +352,13 @@ def transaction_already_seen(signature, wallet_address):
             WHERE signature = ?
               AND wallet_address = ?
             LIMIT 1
-        """, (signature, wallet_address)).fetchone()
+        """, (
+            signature,
+            wallet_address,
+        )).fetchone()
 
         return row is not None
+
     finally:
         con.close()
 
@@ -324,7 +369,12 @@ def save_detected_transaction(
     token_address=None,
     transaction_type=None,
 ):
+
+    if not signature or not wallet_address:
+        return False
+
     with database_transaction() as con:
+
         cursor = con.execute("""
             INSERT OR IGNORE INTO detected_transactions (
                 signature,
@@ -347,8 +397,10 @@ def save_detected_transaction(
 
 
 def mark_transaction_processed(signature, wallet_address):
+
     with database_transaction() as con:
-        con.execute("""
+
+        cursor = con.execute("""
             UPDATE detected_transactions
             SET processed = 1,
                 processed_at = ?
@@ -360,6 +412,8 @@ def mark_transaction_processed(signature, wallet_address):
             wallet_address,
         ))
 
+        return cursor.rowcount == 1
+
 
 def save_token_analysis(
     token_address,
@@ -368,7 +422,9 @@ def save_token_analysis(
     risk_level=None,
     analysis_json=None,
 ):
+
     with database_transaction() as con:
+
         con.execute("""
             INSERT INTO token_analysis (
                 token_address,
@@ -395,7 +451,9 @@ def log_event(
     message,
     details_json=None,
 ):
+
     with database_transaction() as con:
+
         con.execute("""
             INSERT INTO system_events (
                 level,
@@ -415,7 +473,9 @@ def log_event(
 
 
 def get_database_status():
+
     con = get_connection()
+
     try:
         con.execute("SELECT 1")
 
@@ -433,6 +493,6 @@ def get_database_status():
                 if account else None
             ),
         }
+
     finally:
         con.close()
-        
