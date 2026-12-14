@@ -1,13 +1,14 @@
 
+import copy
 import logging
-import math
-import time
 import threading
+import time
 from collections import OrderedDict
 
 import requests
 
 from market_data import validate_token_address, safe_number
+
 
 logger = logging.getLogger(__name__)
 
@@ -17,6 +18,8 @@ REQUEST_TIMEOUT = 15
 MAX_RETRIES = 3
 CACHE_TTL_SECONDS = 30
 MAX_CACHE_SIZE = 500
+
+SYSTEM_PROGRAM_ADDRESS = "11111111111111111111111111111111"
 
 _cache = OrderedDict()
 _cache_lock = threading.Lock()
@@ -39,14 +42,14 @@ def _get_cached(token_address):
 
         _cache.move_to_end(token_address)
 
-        return data.copy()
+        return copy.deepcopy(data)
 
 
 def _set_cached(token_address, data):
     with _cache_lock:
         _cache[token_address] = (
             time.time(),
-            data.copy(),
+            copy.deepcopy(data),
         )
 
         _cache.move_to_end(token_address)
@@ -57,7 +60,7 @@ def _set_cached(token_address, data):
 
 def fetch_rugcheck_report(token_address):
     if not validate_token_address(token_address):
-        raise ValueError("Invalid token address.")
+        raise ValueError("Invalid Solana token address")
 
     cached = _get_cached(token_address)
 
@@ -68,12 +71,13 @@ def fetch_rugcheck_report(token_address):
 
     headers = {
         "Accept": "application/json",
-        "User-Agent": "NEXUS-QUANTUM-PAPER/1.0",
+        "User-Agent": "NEXUS-QUANTUM-PAPER/2.0",
     }
 
     last_error = None
 
     for attempt in range(MAX_RETRIES):
+
         try:
             response = requests.get(
                 url,
@@ -82,23 +86,36 @@ def fetch_rugcheck_report(token_address):
             )
 
             if response.status_code == 429:
-                time.sleep(min(2 ** attempt, 10))
-                continue
-
-            response.raise_for_status()
-
-            data = response.json()
-
-            if not isinstance(data, dict):
-                raise ValueError(
-                    "Invalid RugCheck response."
+                last_error = RuntimeError(
+                    "RugCheck rate limit exceeded"
                 )
 
-            _set_cached(token_address, data)
+            elif response.status_code in (
+                500, 502, 503, 504
+            ):
+                last_error = RuntimeError(
+                    f"RugCheck server error: {response.status_code}"
+                )
 
-            return data
+            else:
+                response.raise_for_status()
 
-        except requests.RequestException as exc:
+                data = response.json()
+
+                if not isinstance(data, dict):
+                    raise ValueError(
+                        "Invalid RugCheck JSON response"
+                    )
+
+                _set_cached(token_address, data)
+
+                return data
+
+        except (
+            requests.RequestException,
+            ValueError,
+        ) as exc:
+
             last_error = exc
 
             logger.warning(
@@ -118,27 +135,26 @@ def fetch_rugcheck_report(token_address):
 
 def _extract_authority(value):
     """
-    Returns:
-        True  = authority active
-        False = authority revoked
-        None  = unknown or malformed
+    True  = authority active
+    False = explicitly revoked
+    None  = unknown
+
+    Missing or null values are NOT automatically
+    interpreted as revoked.
     """
 
-    if value is None:
-        return False
-
-    if isinstance(value, str):
-        normalized = value.strip()
-
-        if normalized in ("", "11111111111111111111111111111111"):
-            return False
-
-        return True
-
-    if isinstance(value, dict):
+    if not isinstance(value, str):
         return None
 
-    return None
+    normalized = value.strip()
+
+    if normalized == "":
+        return None
+
+    if normalized == SYSTEM_PROGRAM_ADDRESS:
+        return False
+
+    return True
 
 
 def _extract_holder_data(report):
@@ -150,6 +166,7 @@ def _extract_holder_data(report):
     percentages = []
 
     for holder in holders:
+
         if not isinstance(holder, dict):
             return None
 
@@ -160,19 +177,16 @@ def _extract_holder_data(report):
         if percentage is None:
             return None
 
-        if percentage < 0 or percentage > 100:
+        if not 0 <= percentage <= 100:
             return None
 
         percentages.append(percentage)
 
     percentages.sort(reverse=True)
 
-    top10_percentage = sum(percentages[:10])
-    largest_percentage = percentages[0]
-
     return {
-        "top10_holder_percent": top10_percentage,
-        "largest_holder_percent": largest_percentage,
+        "top10_holder_percent": sum(percentages[:10]),
+        "largest_holder_percent": percentages[0],
         "holder_count": len(holders),
     }
 
@@ -186,13 +200,28 @@ def _extract_risk_information(report):
     parsed_risks = []
 
     for risk in risks:
+
         if not isinstance(risk, dict):
-            continue
+            return None
+
+        name = risk.get("name")
+        description = risk.get("description")
+        level = risk.get("level")
+
+        if not isinstance(name, str):
+            return None
+
+        if not isinstance(level, str):
+            return None
 
         parsed_risks.append({
-            "name": risk.get("name"),
-            "description": risk.get("description"),
-            "level": risk.get("level"),
+            "name": name,
+            "description": (
+                description
+                if isinstance(description, str)
+                else None
+            ),
+            "level": level,
             "score": safe_number(
                 risk.get("score")
             ),
@@ -201,12 +230,33 @@ def _extract_risk_information(report):
     return parsed_risks
 
 
+def _extract_normalized_score(report):
+    for key in (
+        "score_normalised",
+        "score_normalized",
+    ):
+        if key in report:
+            value = safe_number(report.get(key))
+
+            if value is not None and value >= 0:
+                return value
+
+    return None
+
+
 def analyze_rugcheck_report(report, token_address):
     if not isinstance(report, dict):
-        raise ValueError("Invalid RugCheck report.")
+        raise ValueError("Invalid RugCheck report")
 
-    if report.get("mint") and report.get("mint") != token_address:
-        raise ValueError("RugCheck token address mismatch.")
+    if not validate_token_address(token_address):
+        raise ValueError("Invalid token address")
+
+    report_mint = report.get("mint")
+
+    if report_mint != token_address:
+        raise ValueError(
+            "RugCheck token address missing or mismatched"
+        )
 
     mint_authority = _extract_authority(
         report.get("mintAuthority")
@@ -220,21 +270,24 @@ def analyze_rugcheck_report(report, token_address):
 
     risks = _extract_risk_information(report)
 
-    score_normalised = safe_number(
-        report.get("score_normalised")
+    score_normalised = _extract_normalized_score(
+        report
     )
 
-    if holder_data is None:
-        top10_holder_percent = None
-        largest_holder_percent = None
-    else:
-        top10_holder_percent = holder_data[
-            "top10_holder_percent"
-        ]
+    top10_holder_percent = None
+    largest_holder_percent = None
+    holder_count = None
 
-        largest_holder_percent = holder_data[
-            "largest_holder_percent"
-        ]
+    if holder_data is not None:
+        top10_holder_percent = (
+            holder_data["top10_holder_percent"]
+        )
+
+        largest_holder_percent = (
+            holder_data["largest_holder_percent"]
+        )
+
+        holder_count = holder_data["holder_count"]
 
     data_complete = all([
         mint_authority is not None,
@@ -246,65 +299,26 @@ def analyze_rugcheck_report(report, token_address):
 
     return {
         "token_address": token_address,
+
         "mint_authority": mint_authority,
         "freeze_authority": freeze_authority,
+
         "top10_holder_percent": top10_holder_percent,
         "largest_holder_percent": largest_holder_percent,
-        "holder_count": (
-            holder_data["holder_count"]
-            if holder_data else None
-        ),
+        "holder_count": holder_count,
+
         "risks": risks,
         "rugcheck_score_normalised": score_normalised,
 
-        # RugCheck does not establish LP lock status
-        # through this parser.
+        # Not verified by this module.
         "liquidity_locked": None,
-
-        # Unknown values never count as safe.
         "suspicious_wallets": None,
 
         "data_complete": data_complete,
+
         "source": "RUGCHECK",
         "fetched_at": time.time(),
     }
-
-
-def check_token_security(token_address):
-    if not validate_token_address(token_address):
-        return {
-            "success": False,
-            "approved": False,
-            "reason": "INVALID_TOKEN_ADDRESS",
-        }
-
-    try:
-        report = fetch_rugcheck_report(token_address)
-
-        analysis = analyze_rugcheck_report(
-            report,
-            token_address,
-        )
-
-        return {
-            "success": True,
-            "approved": False,
-            "reason": "SECURITY_ANALYSIS_NOT_COMPLETE",
-            "data": analysis,
-        }
-
-    except Exception as exc:
-        logger.exception(
-            "Security check failed for %s",
-            token_address,
-        )
-
-        return {
-            "success": False,
-            "approved": False,
-            "reason": "SECURITY_DATA_UNAVAILABLE",
-            "error": str(exc),
-        }
 
 
 def evaluate_security(analysis):
@@ -320,22 +334,90 @@ def evaluate_security(analysis):
             "reason": "INCOMPLETE_SECURITY_DATA",
         }
 
-    # Critical checks must be implemented and verified
-    # before any token can pass this module.
+    if analysis.get("mint_authority") is not False:
+        return {
+            "approved": False,
+            "reason": "MINT_AUTHORITY_NOT_CONFIRMED_REVOKED",
+        }
+
+    if analysis.get("freeze_authority") is not False:
+        return {
+            "approved": False,
+            "reason": "FREEZE_AUTHORITY_NOT_CONFIRMED_REVOKED",
+        }
+
+    if analysis.get("liquidity_locked") is not True:
+        return {
+            "approved": False,
+            "reason": "LIQUIDITY_LOCK_NOT_VERIFIED",
+        }
+
+    if analysis.get("suspicious_wallets") is not False:
+        return {
+            "approved": False,
+            "reason": "SUSPICIOUS_WALLETS_NOT_VERIFIED",
+        }
+
+    # Even if the checks above are populated,
+    # additional independent security validation
+    # is required before automatic approval.
+
     return {
         "approved": False,
-        "reason": "LP_LOCK_AND_SUSPICIOUS_WALLET_CHECKS_NOT_IMPLEMENTED",
+        "reason": "AUTOMATIC_SECURITY_APPROVAL_NOT_ENABLED",
     }
+
+
+def check_token_security(token_address):
+    if not validate_token_address(token_address):
+        return {
+            "success": False,
+            "approved": False,
+            "reason": "INVALID_TOKEN_ADDRESS",
+        }
+
+    try:
+        report = fetch_rugcheck_report(
+            token_address
+        )
+
+        analysis = analyze_rugcheck_report(
+            report,
+            token_address,
+        )
+
+        decision = evaluate_security(analysis)
+
+        return {
+            "success": True,
+            "approved": decision["approved"],
+            "reason": decision["reason"],
+            "data": analysis,
+        }
+
+    except Exception as exc:
+
+        logger.exception(
+            "Security check failed for %s",
+            token_address,
+        )
+
+        return {
+            "success": False,
+            "approved": False,
+            "reason": "SECURITY_DATA_UNAVAILABLE",
+            "error": str(exc),
+        }
 
 
 def get_security_status():
     return {
         "provider": "RUGCHECK",
-        "available": True,
+        "api_configured": True,
         "cache_ttl_seconds": CACHE_TTL_SECONDS,
         "lp_lock_verification": False,
         "suspicious_wallet_verification": False,
         "automatic_approval": False,
         "fail_closed": True,
-  }
-  
+    }
+    
