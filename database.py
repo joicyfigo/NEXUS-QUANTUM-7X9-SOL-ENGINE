@@ -47,9 +47,14 @@ def database_transaction():
 
 
 def initialize_database():
-    with database_transaction() as con:
-
+    # WAL deve essere attivato fuori dalla transazione.
+    con = get_connection()
+    try:
         con.execute("PRAGMA journal_mode = WAL")
+    finally:
+        con.close()
+
+    with database_transaction() as con:
 
         con.execute("""
             CREATE TABLE IF NOT EXISTS paper_account (
@@ -413,6 +418,7 @@ def get_database_status():
     con = get_connection()
     try:
         con.execute("SELECT 1")
+
         account = con.execute("""
             SELECT cash_balance, initial_capital
             FROM paper_account
@@ -429,4 +435,4 @@ def get_database_status():
         }
     finally:
         con.close()
-                          
+        
