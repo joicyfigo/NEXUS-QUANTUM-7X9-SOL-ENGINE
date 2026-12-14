@@ -18,15 +18,21 @@ from config import (
 )
 
 from paper_engine import get_portfolio_summary
+
 from trader_registry import (
     get_registry_status,
     get_trader_registry,
 )
+
 from risk_manager import get_risk_manager_status
 
 
 logger = logging.getLogger(__name__)
 
+
+# ============================================================
+# SECURITY
+# ============================================================
 
 def is_admin(user_id):
     return (
@@ -38,6 +44,9 @@ def is_admin(user_id):
 
 def safe_number(value, default=0.0):
     try:
+        if value is None or isinstance(value, bool):
+            return default
+
         number = float(value)
 
         if not math.isfinite(number):
@@ -49,14 +58,43 @@ def safe_number(value, default=0.0):
         return default
 
 
-def format_price(value):
-    price = safe_number(value)
+def safe_integer(value, default=0):
+    number = safe_number(value, None)
 
-    if price <= 0:
+    if number is None or number < 0:
+        return default
+
+    if not number.is_integer():
+        return default
+
+    return int(number)
+
+
+def escape_html(value):
+    return html.escape(str(value or "N/D"))
+
+
+def format_price(value):
+    price = safe_number(value, None)
+
+    if price is None or price <= 0:
         return "N/D"
 
     return f"${price:.10g}"
 
+
+def format_usd(value):
+    number = safe_number(value, None)
+
+    if number is None:
+        return "N/D"
+
+    return f"${number:.2f}"
+
+
+# ============================================================
+# TELEGRAM NOTIFICATIONS
+# ============================================================
 
 async def send_message(application, message):
     if not BOT_TOKEN:
@@ -67,12 +105,17 @@ async def send_message(application, message):
         logger.error("Telegram ADMIN_USER_ID is missing")
         return False
 
+    if application is None:
+        logger.error("Telegram application is missing")
+        return False
+
     try:
         await application.bot.send_message(
             chat_id=ADMIN_USER_ID,
             text=message,
             parse_mode=ParseMode.HTML,
         )
+
         return True
 
     except Exception:
@@ -88,18 +131,24 @@ async def notify_buy(
     price,
     trader_username,
 ):
-    amount = safe_number(amount_usd)
-    symbol = html.escape(str(symbol or "UNKNOWN"))
-    address = html.escape(str(token_address or "N/D"))
-    username = html.escape(
+    amount = safe_number(amount_usd, None)
+
+    if amount is None or amount <= 0:
+        logger.error("Invalid PAPER BUY notification amount")
+        return False
+
+    safe_symbol = escape_html(symbol)
+    address = escape_html(token_address)
+
+    username = escape_html(
         str(trader_username or "UNKNOWN").lstrip("@")
     )
 
     message = (
         "🟢 <b>PAPER BUY</b>\n\n"
-        f"Token: <code>{symbol}</code>\n"
+        f"Token: <code>{safe_symbol}</code>\n"
         f"Trader: @{username}\n"
-        f"Importo: ${amount:.2f}\n"
+        f"Importo: {format_usd(amount)}\n"
         f"Prezzo simulato: {format_price(price)}\n"
         f"Indirizzo: <code>{address}</code>\n\n"
         "⚠️ Operazione esclusivamente simulata."
@@ -117,21 +166,29 @@ async def notify_sell(
     realized_pnl,
     reason,
 ):
-    amount = safe_number(amount_usd)
-    pnl = safe_number(realized_pnl)
+    amount = safe_number(amount_usd, None)
+    pnl = safe_number(realized_pnl, None)
+
+    if amount is None or amount < 0:
+        logger.error("Invalid PAPER SELL notification amount")
+        return False
+
+    if pnl is None:
+        logger.error("Invalid PAPER SELL notification PnL")
+        return False
 
     emoji = "🟢" if pnl >= 0 else "🔴"
 
-    symbol = html.escape(str(symbol or "UNKNOWN"))
-    address = html.escape(str(token_address or "N/D"))
-    safe_reason = html.escape(str(reason or "N/D"))
+    safe_symbol = escape_html(symbol)
+    address = escape_html(token_address)
+    safe_reason = escape_html(reason)
 
     message = (
         f"{emoji} <b>PAPER SELL</b>\n\n"
-        f"Token: <code>{symbol}</code>\n"
-        f"Valore vendita: ${amount:.2f}\n"
+        f"Token: <code>{safe_symbol}</code>\n"
+        f"Valore vendita: {format_usd(amount)}\n"
         f"Prezzo simulato: {format_price(price)}\n"
-        f"Risultato: ${pnl:+.2f}\n"
+        f"Risultato netto: {format_usd(pnl)}\n"
         f"Motivo: {safe_reason}\n"
         f"Indirizzo: <code>{address}</code>\n\n"
         "⚠️ Operazione esclusivamente simulata."
@@ -139,6 +196,10 @@ async def notify_sell(
 
     return await send_message(application, message)
 
+
+# ============================================================
+# START COMMAND
+# ============================================================
 
 async def start_command(
     update: Update,
@@ -152,19 +213,29 @@ async def start_command(
     if not update.message:
         return
 
-    await update.message.reply_text(
+    message = (
         "🚀 <b>NEXUS QUANTUM</b>\n\n"
-        "Sistema PAPER TRADING.\n"
-        "Trading reale: DISABILITATO.\n"
-        "Monitoraggio automatico: NON ATTIVO.\n\n"
-        "Comandi disponibili:\n"
+        "Sistema: PAPER TRADING\n"
+        "Trading reale: DISABILITATO\n"
+        "Monitoraggio automatico: NON ATTIVO\n"
+        "Copy trading automatico: NON ATTIVO\n\n"
+        "<b>Comandi disponibili:</b>\n"
         "/status - Stato sistema\n"
         "/portfolio - Portafoglio virtuale\n"
         "/traders - Trader registrati\n"
-        "/help - Aiuto",
+        "/help - Aiuto\n\n"
+        "Il sistema non esegue transazioni reali."
+    )
+
+    await update.message.reply_text(
+        message,
         parse_mode=ParseMode.HTML,
     )
 
+
+# ============================================================
+# HELP COMMAND
+# ============================================================
 
 async def help_command(
     update: Update,
@@ -178,18 +249,28 @@ async def help_command(
     if not update.message:
         return
 
-    await update.message.reply_text(
+    message = (
         "📚 <b>NEXUS QUANTUM - AIUTO</b>\n\n"
         "/start - Avvio\n"
         "/status - Stato dei moduli\n"
         "/portfolio - Saldo e risultati PAPER\n"
         "/traders - Trader registrati e wallet\n"
         "/help - Aiuto\n\n"
-        "Modalità esclusivamente PAPER.\n"
-        "Nessuna transazione reale viene eseguita.",
+        "<b>Modalità:</b> esclusivamente PAPER.\n"
+        "Nessuna transazione reale viene eseguita.\n\n"
+        "Il monitoraggio automatico dei trader "
+        "non è ancora operativo."
+    )
+
+    await update.message.reply_text(
+        message,
         parse_mode=ParseMode.HTML,
     )
 
+
+# ============================================================
+# STATUS COMMAND
+# ============================================================
 
 async def status_command(
     update: Update,
@@ -207,21 +288,41 @@ async def status_command(
         risk = get_risk_manager_status()
         registry = get_registry_status()
 
+        if not isinstance(risk, dict):
+            risk = {}
+
+        if not isinstance(registry, dict):
+            registry = {}
+
         risk_status = risk.get(
             "status",
             "NON DISPONIBILE",
         )
 
+        total_traders = safe_integer(
+            registry.get("total_traders")
+        )
+
+        verified_wallets = safe_integer(
+            registry.get("verified_wallets")
+        )
+
+        unverified_wallets = safe_integer(
+            registry.get("unverified_wallets")
+        )
+
         message = (
             "🧠 <b>NEXUS QUANTUM STATUS</b>\n\n"
-            f"Modalità: {html.escape(str(TRADING_MODE))}\n"
+            f"Modalità: {escape_html(TRADING_MODE)}\n"
             "Trading reale: DISABILITATO\n"
-            f"Risk manager: {html.escape(str(risk_status))}\n\n"
-            f"Trader registrati: {registry['total_traders']}\n"
-            f"Wallet verificati: {registry['verified_wallets']}\n"
-            f"Wallet non verificati: {registry['unverified_wallets']}\n"
+            f"Risk manager: {escape_html(risk_status)}\n\n"
+            f"Trader registrati: {total_traders}\n"
+            f"Wallet verificati: {verified_wallets}\n"
+            f"Wallet non verificati: {unverified_wallets}\n\n"
+            "Market data: modulo disponibile\n"
             "Monitoraggio automatico: NON ATTIVO\n"
-            "Esecuzione PAPER: non ancora integrata\n"
+            "Copy trading: NON ATTIVO\n"
+            "Esecuzione PAPER automatica: NON INTEGRATA\n"
         )
 
         await update.message.reply_text(
@@ -236,6 +337,10 @@ async def status_command(
             "Errore durante la lettura dello stato del sistema."
         )
 
+
+# ============================================================
+# PORTFOLIO COMMAND
+# ============================================================
 
 async def portfolio_command(
     update: Update,
@@ -252,15 +357,47 @@ async def portfolio_command(
     try:
         portfolio = get_portfolio_summary()
 
+        if not isinstance(portfolio, dict):
+            raise ValueError("Invalid portfolio response")
+
+        initial_capital = safe_number(
+            portfolio.get("initial_capital")
+        )
+
+        cash_balance = safe_number(
+            portfolio.get("cash_balance")
+        )
+
+        open_exposure = safe_number(
+            portfolio.get("open_exposure")
+        )
+
+        positions_value = safe_number(
+            portfolio.get("positions_value")
+        )
+
+        equity = safe_number(
+            portfolio.get("equity")
+        )
+
+        total_pnl = safe_number(
+            portfolio.get("total_pnl")
+        )
+
+        open_positions = safe_integer(
+            portfolio.get("open_positions")
+        )
+
         message = (
             "💰 <b>PAPER PORTFOLIO</b>\n\n"
-            f"Capitale iniziale: ${safe_number(portfolio.get('initial_capital')):.2f}\n"
-            f"Saldo disponibile: ${safe_number(portfolio.get('cash_balance')):.2f}\n"
-            f"Esposizione: ${safe_number(portfolio.get('open_exposure')):.2f}\n"
-            f"Valore posizioni: ${safe_number(portfolio.get('positions_value')):.2f}\n"
-            f"Equity: ${safe_number(portfolio.get('equity')):.2f}\n"
-            f"Profitto/perdita: ${safe_number(portfolio.get('total_pnl')):+.2f}\n"
-            f"Posizioni aperte: {int(safe_number(portfolio.get('open_positions')))}\n"
+            f"Capitale iniziale: {format_usd(initial_capital)}\n"
+            f"Saldo disponibile: {format_usd(cash_balance)}\n"
+            f"Esposizione: {format_usd(open_exposure)}\n"
+            f"Valore posizioni: {format_usd(positions_value)}\n"
+            f"Equity: {format_usd(equity)}\n"
+            f"Profitto/perdita: {format_usd(total_pnl)}\n"
+            f"Posizioni aperte: {open_positions}\n\n"
+            "⚠️ Risultati esclusivamente simulati."
         )
 
         await update.message.reply_text(
@@ -275,6 +412,10 @@ async def portfolio_command(
             "Errore durante la lettura del portafoglio."
         )
 
+
+# ============================================================
+# TRADERS COMMAND
+# ============================================================
 
 async def traders_command(
     update: Update,
@@ -292,27 +433,46 @@ async def traders_command(
         status = get_registry_status()
         traders = get_trader_registry()
 
+        if not isinstance(status, dict):
+            status = {}
+
+        if not isinstance(traders, list):
+            traders = []
+
         lines = [
             "👥 <b>TRADER REGISTRY</b>",
             "",
-            f"Registrati: {status['total_traders']}",
-            f"Wallet verificati: {status['verified_wallets']}",
-            f"Wallet mancanti: {status['unverified_wallets']}",
+            f"Registrati: {safe_integer(status.get('total_traders'))}",
+            f"Wallet verificati: {safe_integer(status.get('verified_wallets'))}",
+            f"Wallet non verificati: {safe_integer(status.get('unverified_wallets'))}",
             "",
         ]
 
         for trader in traders:
-            username = html.escape(
-                str(trader.get("username", "UNKNOWN"))
+            if not isinstance(trader, dict):
+                continue
+
+            username = escape_html(
+                trader.get("username", "UNKNOWN")
             )
 
             wallet = trader.get("wallet")
 
-            if wallet:
+            wallet_verified = (
+                trader.get("wallet_verified") is True
+            )
+
+            if isinstance(wallet, str) and wallet.strip():
                 wallet_text = (
-                    f"<code>{html.escape(str(wallet))}</code>"
+                    f"<code>{escape_html(wallet)}</code>"
                 )
-                wallet_status = "ASSOCIATO"
+
+                wallet_status = (
+                    "VERIFICATO"
+                    if wallet_verified
+                    else "NON VERIFICATO"
+                )
+
             else:
                 wallet_text = "Non associato"
                 wallet_status = "DA VERIFICARE"
@@ -320,14 +480,14 @@ async def traders_command(
             lines.append(
                 f"• @{username}\n"
                 f"  Wallet: {wallet_text}\n"
-                f"  Stato: {wallet_status}"
+                f"  Stato: {wallet_status}\n"
             )
 
         lines.extend([
-            "",
             "Monitoraggio automatico: NON ATTIVO",
-            "L'associazione wallet non dimostra da sola "
-            "l'identità del trader.",
+            "",
+            "L'associazione di un wallet non dimostra "
+            "da sola l'identità del trader.",
         ])
 
         await update.message.reply_text(
@@ -343,12 +503,21 @@ async def traders_command(
         )
 
 
+# ============================================================
+# TELEGRAM APPLICATION
+# ============================================================
+
 def create_telegram_application():
     if not BOT_TOKEN:
         raise RuntimeError("BOT_TOKEN is missing")
 
     if ADMIN_USER_ID is None:
         raise RuntimeError("ADMIN_USER_ID is missing")
+
+    if str(TRADING_MODE).upper() != "PAPER":
+        raise RuntimeError(
+            "NEXUS QUANTUM supports PAPER mode only."
+        )
 
     application = (
         Application.builder()
@@ -376,5 +545,9 @@ def create_telegram_application():
         CommandHandler("traders", traders_command)
     )
 
+    logger.info(
+        "NEXUS QUANTUM Telegram application initialized in PAPER mode."
+    )
+
     return application
-    
+        
