@@ -26,6 +26,8 @@ from trader_registry import (
 
 from risk_manager import get_risk_manager_status
 
+from wallet_monitor import get_monitor_status
+
 
 logger = logging.getLogger(__name__)
 
@@ -90,6 +92,16 @@ def format_usd(value):
         return "N/D"
 
     return f"${number:.2f}"
+
+
+def admin_only(update):
+    user = update.effective_user
+
+    return bool(
+        user
+        and is_admin(user.id)
+        and update.message
+    )
 
 
 # ============================================================
@@ -205,26 +217,25 @@ async def start_command(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
 ):
-    user = update.effective_user
-
-    if not user or not is_admin(user.id):
-        return
-
-    if not update.message:
+    if not admin_only(update):
         return
 
     message = (
         "🚀 <b>NEXUS QUANTUM</b>\n\n"
         "Sistema: PAPER TRADING\n"
-        "Trading reale: DISABILITATO\n"
-        "Monitoraggio automatico: NON ATTIVO\n"
-        "Copy trading automatico: NON ATTIVO\n\n"
+        "Capitale virtuale iniziale: $100.00\n"
+        "Importo per operazione: $2.00\n"
+        "Trading reale: DISABILITATO\n\n"
+        "<b>Funzioni:</b>\n"
+        "Monitoraggio wallet: avviato da main.py\n"
+        "Analisi automatica token: non collegata\n"
+        "Copy trading PAPER: non integrato\n\n"
         "<b>Comandi disponibili:</b>\n"
         "/status - Stato sistema\n"
         "/portfolio - Portafoglio virtuale\n"
         "/traders - Trader registrati\n"
         "/help - Aiuto\n\n"
-        "Il sistema non esegue transazioni reali."
+        "Nessuna transazione reale viene eseguita."
     )
 
     await update.message.reply_text(
@@ -241,12 +252,7 @@ async def help_command(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
 ):
-    user = update.effective_user
-
-    if not user or not is_admin(user.id):
-        return
-
-    if not update.message:
+    if not admin_only(update):
         return
 
     message = (
@@ -256,10 +262,13 @@ async def help_command(
         "/portfolio - Saldo e risultati PAPER\n"
         "/traders - Trader registrati e wallet\n"
         "/help - Aiuto\n\n"
-        "<b>Modalità:</b> esclusivamente PAPER.\n"
-        "Nessuna transazione reale viene eseguita.\n\n"
-        "Il monitoraggio automatico dei trader "
-        "non è ancora operativo."
+        "<b>Configurazione:</b>\n"
+        "Modalità: PAPER esclusivamente\n"
+        "Capitale virtuale: $100\n"
+        "Importo operazione: $2\n"
+        "Trading reale: disabilitato\n\n"
+        "Il monitor rileva variazioni dei saldi token. "
+        "Non tutte le variazioni rappresentano swap."
     )
 
     await update.message.reply_text(
@@ -276,17 +285,13 @@ async def status_command(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
 ):
-    user = update.effective_user
-
-    if not user or not is_admin(user.id):
-        return
-
-    if not update.message:
+    if not admin_only(update):
         return
 
     try:
         risk = get_risk_manager_status()
         registry = get_registry_status()
+        monitor = get_monitor_status()
 
         if not isinstance(risk, dict):
             risk = {}
@@ -294,10 +299,8 @@ async def status_command(
         if not isinstance(registry, dict):
             registry = {}
 
-        risk_status = risk.get(
-            "status",
-            "NON DISPONIBILE",
-        )
+        if not isinstance(monitor, dict):
+            monitor = {}
 
         total_traders = safe_integer(
             registry.get("total_traders")
@@ -311,18 +314,49 @@ async def status_command(
             registry.get("unverified_wallets")
         )
 
+        rpc_configured = monitor.get(
+            "rpc_configured"
+        ) is True
+
+        swap_verification = monitor.get(
+            "swap_verification"
+        ) is True
+
+        risk_status = risk.get(
+            "status",
+            "NON DISPONIBILE",
+        )
+
+        rpc_status = (
+            "CONFIGURATO"
+            if rpc_configured
+            else "NON CONFIGURATO"
+        )
+
+        swap_status = (
+            "ATTIVA"
+            if swap_verification
+            else "NON IMPLEMENTATA"
+        )
+
         message = (
             "🧠 <b>NEXUS QUANTUM STATUS</b>\n\n"
             f"Modalità: {escape_html(TRADING_MODE)}\n"
             "Trading reale: DISABILITATO\n"
             f"Risk manager: {escape_html(risk_status)}\n\n"
-            f"Trader registrati: {total_traders}\n"
+            "<b>TRADER</b>\n"
+            f"Registrati: {total_traders}\n"
             f"Wallet verificati: {verified_wallets}\n"
             f"Wallet non verificati: {unverified_wallets}\n\n"
-            "Market data: modulo disponibile\n"
-            "Monitoraggio automatico: NON ATTIVO\n"
-            "Copy trading: NON ATTIVO\n"
+            "<b>SOLANA MONITOR</b>\n"
+            f"RPC: {rpc_status}\n"
+            "Ciclo scansione: gestito da main.py\n"
+            "Rilevamento variazioni token: DISPONIBILE\n"
+            f"Verifica swap: {swap_status}\n\n"
+            "<b>TRADING</b>\n"
+            "Analisi token automatica: NON COLLEGATA\n"
             "Esecuzione PAPER automatica: NON INTEGRATA\n"
+            "Esecuzione reale: IMPOSSIBILE\n"
         )
 
         await update.message.reply_text(
@@ -346,12 +380,7 @@ async def portfolio_command(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
 ):
-    user = update.effective_user
-
-    if not user or not is_admin(user.id):
-        return
-
-    if not update.message:
+    if not admin_only(update):
         return
 
     try:
@@ -421,12 +450,7 @@ async def traders_command(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
 ):
-    user = update.effective_user
-
-    if not user or not is_admin(user.id):
-        return
-
-    if not update.message:
+    if not admin_only(update):
         return
 
     try:
@@ -462,6 +486,20 @@ async def traders_command(
                 trader.get("wallet_verified") is True
             )
 
+            attribution_status = escape_html(
+                trader.get(
+                    "attribution_status",
+                    "NON DISPONIBILE",
+                )
+            )
+
+            evidence_source = escape_html(
+                trader.get(
+                    "evidence_source",
+                    "N/D",
+                )
+            )
+
             if isinstance(wallet, str) and wallet.strip():
                 wallet_text = (
                     f"<code>{escape_html(wallet)}</code>"
@@ -478,16 +516,19 @@ async def traders_command(
                 wallet_status = "DA VERIFICARE"
 
             lines.append(
-                f"• @{username}\n"
+                f"• <b>@{username}</b>\n"
                 f"  Wallet: {wallet_text}\n"
-                f"  Stato: {wallet_status}\n"
+                f"  Verifica: {wallet_status}\n"
+                f"  Attribuzione: {attribution_status}\n"
+                f"  Fonte: {evidence_source}\n"
             )
 
         lines.extend([
-            "Monitoraggio automatico: NON ATTIVO",
+            "Il formato valido di un wallet non prova "
+            "l'identità del trader.",
             "",
-            "L'associazione di un wallet non dimostra "
-            "da sola l'identità del trader.",
+            "Le attribuzioni pubbliche non equivalgono "
+            "a verifiche indipendenti.",
         ])
 
         await update.message.reply_text(
