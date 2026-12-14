@@ -1,5 +1,6 @@
 
 import os
+import math
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -16,6 +17,7 @@ DATABASE_PATH = DATA_DIR / "nexus_quantum.db"
 
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 
+
 # ============================================================
 # TELEGRAM
 # ============================================================
@@ -31,6 +33,7 @@ except ValueError as exc:
         "ADMIN_USER_ID must be a numeric Telegram user ID."
     ) from exc
 
+
 # ============================================================
 # PAPER TRADING - REAL TRADING PERMANENTLY DISABLED
 # ============================================================
@@ -44,6 +47,7 @@ TRADE_AMOUNT_USD = 2.00
 MAX_OPEN_POSITIONS = 15
 MAX_PORTFOLIO_EXPOSURE_USD = 30.00
 MAX_TOKEN_EXPOSURE_USD = 2.00
+
 
 # ============================================================
 # SOLANA NETWORK
@@ -61,6 +65,7 @@ TRANSACTION_POLL_INTERVAL = 2
 RECONNECT_DELAY_SECONDS = 5
 MAX_RECONNECT_DELAY_SECONDS = 60
 
+
 # ============================================================
 # SELECTED TRADERS
 # ============================================================
@@ -74,6 +79,7 @@ MONITORED_TRADERS = [
 ]
 
 MAX_MONITORED_TRADERS = 5
+
 
 # ============================================================
 # TOKEN ANALYSIS
@@ -92,6 +98,7 @@ REJECT_FREEZE_AUTHORITY = True
 REJECT_SUSPICIOUS_WALLETS = True
 REQUIRE_LIQUIDITY_LOCK = True
 
+
 # ============================================================
 # MARKET DATA
 # ============================================================
@@ -99,6 +106,7 @@ REQUIRE_LIQUIDITY_LOCK = True
 MAX_MARKET_DATA_AGE_SECONDS = 60
 MARKET_DATA_TIMEOUT_SECONDS = 15
 MARKET_DATA_RETRY_COUNT = 3
+
 
 # ============================================================
 # PAPER EXECUTION
@@ -110,6 +118,7 @@ SIMULATE_SLIPPAGE = True
 DEFAULT_SLIPPAGE_BPS = 100
 DEFAULT_FEE_BPS = 30
 
+
 # ============================================================
 # DATABASE
 # ============================================================
@@ -117,17 +126,61 @@ DEFAULT_FEE_BPS = 30
 DATABASE_TIMEOUT_SECONDS = 30
 DATABASE_BUSY_TIMEOUT_MS = 30000
 
+
 # ============================================================
 # LOGGING
 # ============================================================
 
 LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
 
+
+# ============================================================
+# VALIDATION HELPERS
+# ============================================================
+
+def _require_number(name, value, minimum=None, maximum=None):
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be numeric.")
+
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError(f"{name} must be numeric.")
+
+    if not math.isfinite(number):
+        raise ValueError(f"{name} must be finite.")
+
+    if minimum is not None and number < minimum:
+        raise ValueError(f"{name} is below its minimum.")
+
+    if maximum is not None and number > maximum:
+        raise ValueError(f"{name} exceeds its maximum.")
+
+    return number
+
+
+def _require_integer(name, value, minimum=None, maximum=None):
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{name} must be an integer.")
+
+    if minimum is not None and value < minimum:
+        raise ValueError(f"{name} is below its minimum.")
+
+    if maximum is not None and value > maximum:
+        raise ValueError(f"{name} exceeds its maximum.")
+
+    return value
+
+
 # ============================================================
 # CONFIGURATION VALIDATION
 # ============================================================
 
 def validate_config():
+
+    # --------------------------------------------------------
+    # TRADING SAFETY
+    # --------------------------------------------------------
 
     if TRADING_MODE != "PAPER":
         raise RuntimeError(
@@ -139,15 +192,33 @@ def validate_config():
             "Real trading must remain disabled."
         )
 
-    if INITIAL_CAPITAL_USD <= 0:
-        raise ValueError(
-            "Initial capital must be positive."
-        )
+    # --------------------------------------------------------
+    # CAPITAL AND EXPOSURE
+    # --------------------------------------------------------
 
-    if TRADE_AMOUNT_USD <= 0:
-        raise ValueError(
-            "Trade amount must be positive."
-        )
+    _require_number(
+        "INITIAL_CAPITAL_USD",
+        INITIAL_CAPITAL_USD,
+        minimum=0.01,
+    )
+
+    _require_number(
+        "TRADE_AMOUNT_USD",
+        TRADE_AMOUNT_USD,
+        minimum=0.01,
+    )
+
+    _require_number(
+        "MAX_TOKEN_EXPOSURE_USD",
+        MAX_TOKEN_EXPOSURE_USD,
+        minimum=0.01,
+    )
+
+    _require_number(
+        "MAX_PORTFOLIO_EXPOSURE_USD",
+        MAX_PORTFOLIO_EXPOSURE_USD,
+        minimum=0.01,
+    )
 
     if TRADE_AMOUNT_USD > MAX_TOKEN_EXPOSURE_USD:
         raise ValueError(
@@ -159,95 +230,266 @@ def validate_config():
             "Portfolio exposure exceeds initial capital."
         )
 
-    if MAX_OPEN_POSITIONS <= 0:
+    if MAX_TOKEN_EXPOSURE_USD > MAX_PORTFOLIO_EXPOSURE_USD:
         raise ValueError(
-            "Maximum open positions must be positive."
+            "Token exposure exceeds portfolio exposure."
         )
 
-    if MAX_PORTFOLIO_EXPOSURE_USD <= 0:
+    _require_integer(
+        "MAX_OPEN_POSITIONS",
+        MAX_OPEN_POSITIONS,
+        minimum=1,
+        maximum=100,
+    )
+
+    # --------------------------------------------------------
+    # TRADER REGISTRY
+    # --------------------------------------------------------
+
+    if not isinstance(MONITORED_TRADERS, list):
         raise ValueError(
-            "Portfolio exposure must be positive."
+            "MONITORED_TRADERS must be a list."
         )
 
-    if MAX_TOKEN_EXPOSURE_USD <= 0:
-        raise ValueError(
-            "Token exposure must be positive."
-        )
+    _require_integer(
+        "MAX_MONITORED_TRADERS",
+        MAX_MONITORED_TRADERS,
+        minimum=1,
+        maximum=100,
+    )
 
     if MAX_MONITORED_TRADERS != len(MONITORED_TRADERS):
         raise ValueError(
             "Monitored trader configuration is inconsistent."
         )
 
-    normalized = [
-        trader.strip().lstrip("@").lower()
-        for trader in MONITORED_TRADERS
-    ]
+    normalized = []
+
+    for trader in MONITORED_TRADERS:
+
+        if not isinstance(trader, str):
+            raise ValueError(
+                "Invalid monitored trader username."
+            )
+
+        username = trader.strip().lstrip("@").lower()
+
+        if not username:
+            raise ValueError(
+                "Empty monitored trader username."
+            )
+
+        if len(username) > 64:
+            raise ValueError(
+                "Monitored trader username is too long."
+            )
+
+        if not all(
+            character.isalnum() or character == "_"
+            for character in username
+        ):
+            raise ValueError(
+                "Invalid characters in monitored trader username."
+            )
+
+        normalized.append(username)
 
     if len(set(normalized)) != len(normalized):
         raise ValueError(
             "Duplicate monitored traders detected."
         )
 
-    if not 0 <= MIN_TOKEN_SCORE <= 100:
+    # --------------------------------------------------------
+    # TOKEN ANALYSIS
+    # --------------------------------------------------------
+
+    _require_number(
+        "MIN_TOKEN_SCORE",
+        MIN_TOKEN_SCORE,
+        minimum=0,
+        maximum=100,
+    )
+
+    _require_number(
+        "MIN_LIQUIDITY_USD",
+        MIN_LIQUIDITY_USD,
+        minimum=0.01,
+    )
+
+    _require_number(
+        "MIN_VOLUME_5M_USD",
+        MIN_VOLUME_5M_USD,
+        minimum=0.01,
+    )
+
+    _require_number(
+        "MAX_TOP10_HOLDER_PERCENT",
+        MAX_TOP10_HOLDER_PERCENT,
+        minimum=0,
+        maximum=100,
+    )
+
+    _require_number(
+        "MAX_SINGLE_HOLDER_PERCENT",
+        MAX_SINGLE_HOLDER_PERCENT,
+        minimum=0,
+        maximum=100,
+    )
+
+    security_flags = [
+        REJECT_MINT_AUTHORITY,
+        REJECT_FREEZE_AUTHORITY,
+        REJECT_SUSPICIOUS_WALLETS,
+        REQUIRE_LIQUIDITY_LOCK,
+    ]
+
+    if not all(
+        isinstance(flag, bool)
+        for flag in security_flags
+    ):
         raise ValueError(
-            "Token score must be between 0 and 100."
+            "Security configuration flags must be boolean."
         )
 
-    if MIN_LIQUIDITY_USD <= 0:
+    # --------------------------------------------------------
+    # MARKET DATA
+    # --------------------------------------------------------
+
+    _require_number(
+        "MAX_MARKET_DATA_AGE_SECONDS",
+        MAX_MARKET_DATA_AGE_SECONDS,
+        minimum=1,
+    )
+
+    _require_number(
+        "MARKET_DATA_TIMEOUT_SECONDS",
+        MARKET_DATA_TIMEOUT_SECONDS,
+        minimum=1,
+        maximum=120,
+    )
+
+    _require_integer(
+        "MARKET_DATA_RETRY_COUNT",
+        MARKET_DATA_RETRY_COUNT,
+        minimum=0,
+        maximum=10,
+    )
+
+    # --------------------------------------------------------
+    # EXECUTION COSTS
+    # --------------------------------------------------------
+
+    if not isinstance(SIMULATE_FEES, bool):
         raise ValueError(
-            "Minimum liquidity must be positive."
+            "SIMULATE_FEES must be boolean."
         )
 
-    if MIN_VOLUME_5M_USD <= 0:
+    if not isinstance(SIMULATE_SLIPPAGE, bool):
         raise ValueError(
-            "Minimum volume must be positive."
+            "SIMULATE_SLIPPAGE must be boolean."
         )
 
-    if MAX_MARKET_DATA_AGE_SECONDS <= 0:
+    _require_number(
+        "DEFAULT_SLIPPAGE_BPS",
+        DEFAULT_SLIPPAGE_BPS,
+        minimum=0,
+        maximum=9999,
+    )
+
+    _require_number(
+        "DEFAULT_FEE_BPS",
+        DEFAULT_FEE_BPS,
+        minimum=0,
+        maximum=9999,
+    )
+
+    # --------------------------------------------------------
+    # DATABASE
+    # --------------------------------------------------------
+
+    _require_number(
+        "DATABASE_TIMEOUT_SECONDS",
+        DATABASE_TIMEOUT_SECONDS,
+        minimum=0.1,
+        maximum=300,
+    )
+
+    _require_integer(
+        "DATABASE_BUSY_TIMEOUT_MS",
+        DATABASE_BUSY_TIMEOUT_MS,
+        minimum=0,
+        maximum=300000,
+    )
+
+    # --------------------------------------------------------
+    # SOLANA
+    # --------------------------------------------------------
+
+    if NETWORK != "SOLANA":
         raise ValueError(
-            "Market data age must be positive."
+            "Only the Solana network is supported."
         )
 
-    if MARKET_DATA_TIMEOUT_SECONDS <= 0:
+    if CHAIN_ID != "solana":
         raise ValueError(
-            "Market data timeout must be positive."
+            "Invalid Solana chain identifier."
         )
 
-    if MARKET_DATA_RETRY_COUNT < 0:
-        raise ValueError(
-            "Market data retries cannot be negative."
-        )
-
-    if DEFAULT_SLIPPAGE_BPS < 0:
-        raise ValueError(
-            "Slippage cannot be negative."
-        )
-
-    if DEFAULT_FEE_BPS < 0:
-        raise ValueError(
-            "Fees cannot be negative."
-        )
-
-    if DATABASE_TIMEOUT_SECONDS <= 0:
-        raise ValueError(
-            "Database timeout must be positive."
-        )
-
-    if DATABASE_BUSY_TIMEOUT_MS < 0:
-        raise ValueError(
-            "Database busy timeout cannot be negative."
-        )
-
-    if not SOLANA_RPC_URL.startswith(("https://", "http://")):
+    if not isinstance(SOLANA_RPC_URL, str):
         raise ValueError(
             "Invalid Solana RPC URL."
         )
 
-    if not LOG_LEVEL:
+    if not SOLANA_RPC_URL.startswith("https://"):
         raise ValueError(
-            "LOG_LEVEL cannot be empty."
+            "Solana RPC must use HTTPS."
         )
+
+    _require_number(
+        "TRANSACTION_POLL_INTERVAL",
+        TRANSACTION_POLL_INTERVAL,
+        minimum=0.5,
+        maximum=60,
+    )
+
+    _require_number(
+        "RECONNECT_DELAY_SECONDS",
+        RECONNECT_DELAY_SECONDS,
+        minimum=1,
+        maximum=300,
+    )
+
+    _require_number(
+        "MAX_RECONNECT_DELAY_SECONDS",
+        MAX_RECONNECT_DELAY_SECONDS,
+        minimum=1,
+        maximum=900,
+    )
+
+    if MAX_RECONNECT_DELAY_SECONDS < RECONNECT_DELAY_SECONDS:
+        raise ValueError(
+            "Maximum reconnect delay cannot be lower than initial delay."
+        )
+
+    # --------------------------------------------------------
+    # LOGGING
+    # --------------------------------------------------------
+
+    allowed_log_levels = {
+        "DEBUG",
+        "INFO",
+        "WARNING",
+        "ERROR",
+        "CRITICAL",
+    }
+
+    if LOG_LEVEL not in allowed_log_levels:
+        raise ValueError(
+            "Invalid LOG_LEVEL."
+        )
+
+    return True
 
 
 validate_config()
+    
