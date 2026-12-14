@@ -14,6 +14,7 @@ from config import (
     MIN_LIQUIDITY_USD,
     MIN_VOLUME_5M_USD,
     MAX_MARKET_DATA_AGE_SECONDS,
+    DEFAULT_FEE_BPS,
 )
 
 from database import (
@@ -23,17 +24,22 @@ from database import (
 )
 
 from paper_engine import get_open_position
+from market_data import validate_token_address
 
 
 logger = logging.getLogger(__name__)
 
+
+# ============================================================
+# RISK DECISION
+# ============================================================
 
 class RiskDecision:
 
     def __init__(self, approved, reason, details=None):
         self.approved = bool(approved)
         self.reason = str(reason)
-        self.details = details or {}
+        self.details = details if isinstance(details, dict) else {}
 
     def to_dict(self):
         return {
@@ -66,14 +72,10 @@ def safe_number(value, default=None):
 
 def parse_timestamp(value):
 
-    if value is None:
+    if value is None or isinstance(value, bool):
         return None
 
     try:
-
-        if isinstance(value, bool):
-            return None
-
         if isinstance(value, (int, float)):
             timestamp = float(value)
 
@@ -106,6 +108,54 @@ def parse_timestamp(value):
         return None
 
 
+def _valid_positive_config(value):
+    number = safe_number(value)
+
+    return number is not None and number > 0
+
+
+def _valid_limits_config():
+
+    if not _valid_positive_config(TRADE_AMOUNT_USD):
+        return False
+
+    if not _valid_positive_config(MAX_OPEN_POSITIONS):
+        return False
+
+    if not _valid_positive_config(MAX_PORTFOLIO_EXPOSURE_USD):
+        return False
+
+    if not _valid_positive_config(MAX_TOKEN_EXPOSURE_USD):
+        return False
+
+    if not _valid_positive_config(MIN_LIQUIDITY_USD):
+        return False
+
+    if not _valid_positive_config(MIN_VOLUME_5M_USD):
+        return False
+
+    if not _valid_positive_config(MAX_MARKET_DATA_AGE_SECONDS):
+        return False
+
+    fee_bps = safe_number(DEFAULT_FEE_BPS)
+
+    if fee_bps is None or not 0 <= fee_bps < 10000:
+        return False
+
+    score = safe_number(MIN_TOKEN_SCORE)
+
+    if score is None or not 0 <= score <= 100:
+        return False
+
+    if TRADE_AMOUNT_USD > MAX_TOKEN_EXPOSURE_USD:
+        return False
+
+    if TRADE_AMOUNT_USD > MAX_PORTFOLIO_EXPOSURE_USD:
+        return False
+
+    return True
+
+
 # ============================================================
 # TRADING MODE
 # ============================================================
@@ -125,10 +175,14 @@ def check_trading_mode():
 # MARKET DATA
 # ============================================================
 
-def check_market_data(market_data):
+def check_market_data(market_data, token_address=None):
 
     if not isinstance(market_data, dict):
         return False, "INVALID_MARKET_DATA"
+
+    if token_address is not None:
+        if market_data.get("token_address") != token_address:
+            return False, "TOKEN_ADDRESS_MISMATCH"
 
     price = safe_number(
         market_data.get("price_usd")
@@ -177,10 +231,14 @@ def check_market_data(market_data):
 # TOKEN ANALYSIS
 # ============================================================
 
-def check_token_analysis(token_analysis):
+def check_token_analysis(token_analysis, token_address=None):
 
     if not isinstance(token_analysis, dict):
         return False, "INVALID_TOKEN_ANALYSIS"
+
+    if token_address is not None:
+        if token_analysis.get("token_address") != token_address:
+            return False, "ANALYSIS_TOKEN_ADDRESS_MISMATCH"
 
     if token_analysis.get("approved") is not True:
         return False, "TOKEN_ANALYSIS_NOT_APPROVED"
@@ -200,7 +258,9 @@ def check_token_analysis(token_analysis):
     if score < MIN_TOKEN_SCORE:
         return False, "TOKEN_SCORE_TOO_LOW"
 
-    if token_analysis.get("critical_risks"):
+    critical_risks = token_analysis.get("critical_risks")
+
+    if critical_risks:
         return False, "CRITICAL_TOKEN_RISK"
 
     if token_analysis.get("decision") not in (
@@ -218,18 +278,16 @@ def check_token_analysis(token_analysis):
 
 def check_portfolio_limits(token_address):
 
-    if not isinstance(token_address, str):
+    if not validate_token_address(token_address):
         return RiskDecision(
             False,
             "INVALID_TOKEN_ADDRESS",
         )
 
-    token_address = token_address.strip()
-
-    if not token_address:
+    if not _valid_limits_config():
         return RiskDecision(
             False,
-            "MISSING_TOKEN_ADDRESS",
+            "INVALID_RISK_CONFIGURATION",
         )
 
     try:
@@ -254,21 +312,23 @@ def check_portfolio_limits(token_address):
                 "POSITION_COUNT_UNAVAILABLE",
             )
 
-        open_count = int(open_count)
-
-        if open_count < 0:
+        if open_count < 0 or not open_count.is_integer():
             return RiskDecision(
                 False,
                 "INVALID_POSITION_COUNT",
             )
 
-        if open_count >= MAX_OPEN_POSITIONS:
+        open_count = int(open_count)
+
+        maximum_positions = int(MAX_OPEN_POSITIONS)
+
+        if open_count >= maximum_positions:
             return RiskDecision(
                 False,
                 "MAX_OPEN_POSITIONS_REACHED",
                 {
                     "open_positions": open_count,
-                    "maximum": MAX_OPEN_POSITIONS,
+                    "maximum": maximum_positions,
                 },
             )
 
@@ -323,10 +383,6 @@ def check_portfolio_limits(token_address):
                 False,
                 "ACCOUNT_BALANCE_UNAVAILABLE",
             )
-
-        # The paper engine charges entry fees separately.
-        # Reserve enough balance for the configured fee too.
-        from config import DEFAULT_FEE_BPS
 
         entry_fee = (
             requested_amount
@@ -401,8 +457,21 @@ def evaluate_trade_risk(
             mode_reason,
         )
 
+    if not validate_token_address(token_address):
+        return RiskDecision(
+            False,
+            "INVALID_TOKEN_ADDRESS",
+        )
+
+    if not _valid_limits_config():
+        return RiskDecision(
+            False,
+            "INVALID_RISK_CONFIGURATION",
+        )
+
     market_ok, market_reason = check_market_data(
-        market_data
+        market_data,
+        token_address,
     )
 
     if not market_ok:
@@ -412,25 +481,14 @@ def evaluate_trade_risk(
         )
 
     analysis_ok, analysis_reason = check_token_analysis(
-        token_analysis
+        token_analysis,
+        token_address,
     )
 
     if not analysis_ok:
         return RiskDecision(
             False,
             analysis_reason,
-        )
-
-    if market_data.get("token_address") != token_address:
-        return RiskDecision(
-            False,
-            "TOKEN_ADDRESS_MISMATCH",
-        )
-
-    if token_analysis.get("token_address") != token_address:
-        return RiskDecision(
-            False,
-            "ANALYSIS_TOKEN_ADDRESS_MISMATCH",
         )
 
     portfolio_decision = check_portfolio_limits(
@@ -462,16 +520,23 @@ def get_risk_manager_status():
 
     mode_ok, mode_reason = check_trading_mode()
 
+    config_ok = _valid_limits_config()
+
+    ready = mode_ok and config_ok
+
     return {
         "module": "risk_manager",
-        "status": "READY" if mode_ok else "BLOCKED",
+        "status": "READY" if ready else "BLOCKED",
         "trading_mode": TRADING_MODE,
         "real_trading_enabled": REAL_TRADING_ENABLED,
         "trade_amount_usd": TRADE_AMOUNT_USD,
         "max_open_positions": MAX_OPEN_POSITIONS,
         "max_portfolio_exposure_usd": MAX_PORTFOLIO_EXPOSURE_USD,
+        "max_token_exposure_usd": MAX_TOKEN_EXPOSURE_USD,
         "min_token_score": MIN_TOKEN_SCORE,
         "daily_loss_limit": None,
+        "configuration_valid": config_ok,
         "mode_check": mode_reason,
-        }
+        "automatic_execution": False,
+    }
     
