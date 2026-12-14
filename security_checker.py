@@ -25,6 +25,10 @@ _cache = OrderedDict()
 _cache_lock = threading.Lock()
 
 
+# ============================================================
+# CACHE
+# ============================================================
+
 def _get_cached(token_address):
     now = time.time()
 
@@ -58,6 +62,10 @@ def _set_cached(token_address, data):
             _cache.popitem(last=False)
 
 
+# ============================================================
+# RUGCHECK API
+# ============================================================
+
 def fetch_rugcheck_report(token_address):
     if not validate_token_address(token_address):
         raise ValueError("Invalid Solana token address")
@@ -85,31 +93,44 @@ def fetch_rugcheck_report(token_address):
                 timeout=REQUEST_TIMEOUT,
             )
 
-            if response.status_code == 429:
-                last_error = RuntimeError(
-                    "RugCheck rate limit exceeded"
-                )
-
-            elif response.status_code in (
-                500, 502, 503, 504
-            ):
-                last_error = RuntimeError(
-                    f"RugCheck server error: {response.status_code}"
-                )
-
-            else:
-                response.raise_for_status()
-
-                data = response.json()
-
-                if not isinstance(data, dict):
-                    raise ValueError(
-                        "Invalid RugCheck JSON response"
+            try:
+                if response.status_code == 429:
+                    last_error = RuntimeError(
+                        "RugCheck rate limit exceeded"
                     )
 
-                _set_cached(token_address, data)
+                elif response.status_code in (
+                    500,
+                    502,
+                    503,
+                    504,
+                ):
+                    last_error = RuntimeError(
+                        f"RugCheck server error: "
+                        f"{response.status_code}"
+                    )
 
-                return data
+                else:
+                    response.raise_for_status()
+
+                    data = response.json()
+
+                    if not isinstance(data, dict):
+                        raise ValueError(
+                            "Invalid RugCheck JSON response"
+                        )
+
+                    if data.get("mint") != token_address:
+                        raise ValueError(
+                            "RugCheck returned a mismatched token"
+                        )
+
+                    _set_cached(token_address, data)
+
+                    return data
+
+            finally:
+                response.close()
 
         except (
             requests.RequestException,
@@ -118,12 +139,12 @@ def fetch_rugcheck_report(token_address):
 
             last_error = exc
 
-            logger.warning(
-                "RugCheck request failed (%s/%s): %s",
-                attempt + 1,
-                MAX_RETRIES,
-                exc,
-            )
+        logger.warning(
+            "RugCheck request failed (%s/%s): %s",
+            attempt + 1,
+            MAX_RETRIES,
+            last_error,
+        )
 
         if attempt < MAX_RETRIES - 1:
             time.sleep(min(2 ** attempt, 5))
@@ -133,13 +154,18 @@ def fetch_rugcheck_report(token_address):
     )
 
 
+# ============================================================
+# AUTHORITY VALIDATION
+# ============================================================
+
 def _extract_authority(value):
     """
-    True  = authority active
-    False = explicitly revoked
-    None  = unknown
+    True  = authority address is active.
+    False = recognized revoked representation.
+    None  = missing, empty or unknown.
 
-    Missing or null values are NOT automatically
+    Important:
+    Missing or null values are not automatically
     interpreted as revoked.
     """
 
@@ -148,14 +174,21 @@ def _extract_authority(value):
 
     normalized = value.strip()
 
-    if normalized == "":
+    if not normalized:
         return None
 
     if normalized == SYSTEM_PROGRAM_ADDRESS:
         return False
 
+    if not validate_token_address(normalized):
+        return None
+
     return True
 
+
+# ============================================================
+# HOLDER ANALYSIS
+# ============================================================
 
 def _extract_holder_data(report):
     holders = report.get("topHolders")
@@ -187,9 +220,13 @@ def _extract_holder_data(report):
     return {
         "top10_holder_percent": sum(percentages[:10]),
         "largest_holder_percent": percentages[0],
-        "holder_count": len(holders),
+        "holder_count": len(percentages),
     }
 
+
+# ============================================================
+# RISK ANALYSIS
+# ============================================================
 
 def _extract_risk_information(report):
     risks = report.get("risks")
@@ -208,20 +245,23 @@ def _extract_risk_information(report):
         description = risk.get("description")
         level = risk.get("level")
 
-        if not isinstance(name, str):
+        if not isinstance(name, str) or not name.strip():
             return None
 
-        if not isinstance(level, str):
+        if not isinstance(level, str) or not level.strip():
             return None
 
         parsed_risks.append({
-            "name": name,
+            "name": name.strip(),
+
             "description": (
                 description
                 if isinstance(description, str)
                 else None
             ),
-            "level": level,
+
+            "level": level.strip(),
+
             "score": safe_number(
                 risk.get("score")
             ),
@@ -230,19 +270,31 @@ def _extract_risk_information(report):
     return parsed_risks
 
 
+# ============================================================
+# RUGCHECK SCORE
+# ============================================================
+
 def _extract_normalized_score(report):
     for key in (
         "score_normalised",
         "score_normalized",
     ):
-        if key in report:
-            value = safe_number(report.get(key))
+        if key not in report:
+            continue
 
-            if value is not None and value >= 0:
-                return value
+        value = safe_number(
+            report.get(key)
+        )
+
+        if value is not None and value >= 0:
+            return value
 
     return None
 
+
+# ============================================================
+# REPORT ANALYSIS
+# ============================================================
 
 def analyze_rugcheck_report(report, token_address):
     if not isinstance(report, dict):
@@ -251,9 +303,7 @@ def analyze_rugcheck_report(report, token_address):
     if not validate_token_address(token_address):
         raise ValueError("Invalid token address")
 
-    report_mint = report.get("mint")
-
-    if report_mint != token_address:
+    if report.get("mint") != token_address:
         raise ValueError(
             "RugCheck token address missing or mismatched"
         )
@@ -279,6 +329,7 @@ def analyze_rugcheck_report(report, token_address):
     holder_count = None
 
     if holder_data is not None:
+
         top10_holder_percent = (
             holder_data["top10_holder_percent"]
         )
@@ -287,7 +338,9 @@ def analyze_rugcheck_report(report, token_address):
             holder_data["largest_holder_percent"]
         )
 
-        holder_count = holder_data["holder_count"]
+        holder_count = (
+            holder_data["holder_count"]
+        )
 
     data_complete = all([
         mint_authority is not None,
@@ -308,18 +361,24 @@ def analyze_rugcheck_report(report, token_address):
         "holder_count": holder_count,
 
         "risks": risks,
+
         "rugcheck_score_normalised": score_normalised,
 
-        # Not verified by this module.
+        # These checks are not performed by this module.
         "liquidity_locked": None,
         "suspicious_wallets": None,
 
         "data_complete": data_complete,
 
         "source": "RUGCHECK",
+
         "fetched_at": time.time(),
     }
 
+
+# ============================================================
+# SECURITY DECISION
+# ============================================================
 
 def evaluate_security(analysis):
     if not isinstance(analysis, dict):
@@ -358,15 +417,18 @@ def evaluate_security(analysis):
             "reason": "SUSPICIOUS_WALLETS_NOT_VERIFIED",
         }
 
-    # Even if the checks above are populated,
-    # additional independent security validation
-    # is required before automatic approval.
+    # Automatic approval remains disabled.
+    # Independent security checks are still required.
 
     return {
         "approved": False,
         "reason": "AUTOMATIC_SECURITY_APPROVAL_NOT_ENABLED",
     }
 
+
+# ============================================================
+# PUBLIC SECURITY CHECK
+# ============================================================
 
 def check_token_security(token_address):
     if not validate_token_address(token_address):
@@ -386,7 +448,9 @@ def check_token_security(token_address):
             token_address,
         )
 
-        decision = evaluate_security(analysis)
+        decision = evaluate_security(
+            analysis
+        )
 
         return {
             "success": True,
@@ -410,14 +474,26 @@ def check_token_security(token_address):
         }
 
 
+# ============================================================
+# STATUS
+# ============================================================
+
 def get_security_status():
     return {
         "provider": "RUGCHECK",
-        "api_configured": True,
+
+        "public_endpoint_configured": True,
+        "connection_verified": False,
+
         "cache_ttl_seconds": CACHE_TTL_SECONDS,
+
         "lp_lock_verification": False,
         "suspicious_wallet_verification": False,
+
         "automatic_approval": False,
         "fail_closed": True,
-    }
+
+        "paper_only": True,
+        "real_trading_enabled": False,
+            }
     
