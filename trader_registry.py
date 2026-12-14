@@ -205,4 +205,3 @@ def get_registry_status():
         "monitoring_active": False,
         "monitoring_mode": "PAPER",
     }
-    
