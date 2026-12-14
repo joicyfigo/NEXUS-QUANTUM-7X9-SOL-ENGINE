@@ -1,0 +1,54 @@
+
+name: NEXUS QUANTUM
+
+on:
+  workflow_dispatch:
+
+  schedule:
+    - cron: "0 */6 * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nexus-quantum-paper
+  cancel-in-progress: false
+
+jobs:
+  nexus-quantum:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Restore PAPER database
+        uses: actions/cache@v4
+        with:
+          path: data/nexus_quantum.db
+          key: nexus-paper-db-${{ github.ref_name }}-${{ github.run_id }}
+          restore-keys: |
+            nexus-paper-db-${{ github.ref_name }}-
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Start NEXUS QUANTUM
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          ADMIN_USER_ID: ${{ secrets.ADMIN_USER_ID }}
+          TRADING_MODE: PAPER
+          REAL_TRADING_ENABLED: "False"
+          PYTHONUNBUFFERED: "1"
+        run: python main.py
+        
