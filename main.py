@@ -8,9 +8,13 @@ from config import (
     TRADING_MODE,
     REAL_TRADING_ENABLED,
     validate_config,
+    TRANSACTION_POLL_INTERVAL,
 )
 
-from database import initialize_database
+from database import (
+    initialize_database,
+    verify_database,
+)
 
 from trader_registry import (
     initialize_trader_registry,
@@ -26,10 +30,13 @@ from telegram_bot import create_telegram_application
 
 
 # ============================================================
-# CONFIGURAZIONE
+# CONFIGURATION
 # ============================================================
 
-WALLET_SCAN_INTERVAL_SECONDS = 60
+WALLET_SCAN_INTERVAL_SECONDS = max(
+    5,
+    int(TRANSACTION_POLL_INTERVAL),
+)
 
 
 # ============================================================
@@ -53,28 +60,29 @@ logger = logging.getLogger("NEXUS_QUANTUM")
 
 
 # ============================================================
-# STARTUP SECURITY CHECKS
+# STARTUP SECURITY
 # ============================================================
 
 def startup_checks():
+
     logger.info("Starting NEXUS QUANTUM")
 
     if TRADING_MODE != "PAPER":
         raise RuntimeError(
-            "SECURITY ERROR: PAPER mode is mandatory"
+            "SECURITY ERROR: PAPER mode is mandatory."
         )
 
     if REAL_TRADING_ENABLED is not False:
         raise RuntimeError(
-            "SECURITY ERROR: real trading must remain disabled"
+            "SECURITY ERROR: Real trading must remain disabled."
         )
 
     validate_config()
 
     logger.info("Trading mode: PAPER")
     logger.info("Real trading: PERMANENTLY DISABLED")
-    logger.info("Wallet monitoring: ENABLED")
-    logger.info("Automatic PAPER execution: NOT YET INTEGRATED")
+    logger.info("Network: SOLANA")
+    logger.info("Automatic execution: NOT CONNECTED")
 
 
 # ============================================================
@@ -82,11 +90,17 @@ def startup_checks():
 # ============================================================
 
 def initialize_system():
+
     logger.info("Initializing database")
 
     initialize_database()
 
-    logger.info("Database initialized successfully")
+    if not verify_database():
+        raise RuntimeError(
+            "Database integrity verification failed."
+        )
+
+    logger.info("Database initialized and verified")
 
     logger.info("Initializing trader registry")
 
@@ -94,19 +108,19 @@ def initialize_system():
 
     if not isinstance(registry_result, dict):
         raise RuntimeError(
-            "Invalid trader registry initialization response"
+            "Invalid trader registry initialization response."
         )
 
     if registry_result.get("success") is not True:
         raise RuntimeError(
-            "Trader registry initialization failed"
+            "Trader registry initialization failed."
         )
 
     registry = get_registry_status()
 
     if not isinstance(registry, dict):
         raise RuntimeError(
-            "Invalid trader registry status"
+            "Invalid trader registry status."
         )
 
     logger.info(
@@ -118,7 +132,7 @@ def initialize_system():
 
     if not isinstance(monitor_status, dict):
         raise RuntimeError(
-            "Invalid wallet monitor status"
+            "Invalid wallet monitor status."
         )
 
     logger.info(
@@ -128,21 +142,21 @@ def initialize_system():
 
     if not monitor_status.get("rpc_configured"):
         logger.warning(
-            "Solana RPC is not configured correctly"
+            "Solana RPC is not configured correctly."
         )
 
     if registry.get("verified_wallets", 0) == 0:
         logger.warning(
-            "No independently verified trader wallets"
+            "No independently verified trader wallets."
         )
 
     logger.warning(
-        "Detected token balance changes are NOT automatically "
-        "classified as confirmed swaps"
+        "Detected transactions are not automatically "
+        "classified as confirmed swaps."
     )
 
     logger.warning(
-        "Automatic PAPER trade execution is not connected"
+        "Automatic PAPER trade execution is not connected."
     )
 
 
@@ -151,9 +165,11 @@ def initialize_system():
 # ============================================================
 
 def configure_shutdown_signals(loop, stop_event):
+
     configured_signals = []
 
     for sig in (signal.SIGINT, signal.SIGTERM):
+
         try:
             loop.add_signal_handler(
                 sig,
@@ -168,9 +184,10 @@ def configure_shutdown_signals(loop, stop_event):
             ValueError,
             AttributeError,
         ):
+
             logger.debug(
                 "Async signal handler unavailable for %s",
-                sig,
+                sig.name,
             )
 
     if configured_signals:
@@ -180,69 +197,76 @@ def configure_shutdown_signals(loop, stop_event):
         )
     else:
         logger.warning(
-            "Async signal handlers unavailable"
+            "Async signal handlers unavailable."
         )
 
 
 # ============================================================
-# SOLANA WALLET MONITORING LOOP
+# WALLET MONITORING LOOP
 # ============================================================
 
 async def wallet_monitor_loop(stop_event):
+
     logger.info(
-        "Solana wallet monitoring loop started"
+        "Solana wallet monitoring loop started."
     )
 
     while not stop_event.is_set():
+
         try:
+
             logger.info(
-                "Starting monitored wallet scan"
+                "Starting monitored wallet scan."
             )
 
-            detected_transactions = await asyncio.to_thread(
+            result = await asyncio.to_thread(
                 scan_all_traders
             )
 
-            if isinstance(detected_transactions, list):
-                detected_count = len(detected_transactions)
+            if isinstance(result, list):
+                detected_count = len(result)
             else:
                 detected_count = 0
 
             logger.info(
-                "Wallet scan completed. New detected records: %s",
+                "Wallet scan completed. "
+                "Detected records: %s",
                 detected_count,
             )
 
-            if detected_count:
-                logger.warning(
-                    "New token balance changes detected. "
-                    "They remain unconfirmed until swap decoding."
+            if detected_count > 0:
+
+                logger.info(
+                    "New transaction records detected. "
+                    "Swap classification is still required."
                 )
 
         except asyncio.CancelledError:
             raise
 
         except Exception:
+
             logger.exception(
-                "Wallet monitoring scan failed"
+                "Wallet monitoring scan failed."
             )
 
         try:
+
             await asyncio.wait_for(
                 stop_event.wait(),
                 timeout=WALLET_SCAN_INTERVAL_SECONDS,
             )
 
         except asyncio.TimeoutError:
-            pass
+            continue
 
     logger.info(
-        "Solana wallet monitoring loop stopped"
+        "Solana wallet monitoring loop stopped."
     )
 
 
 # ============================================================
-# SAFE APPLICATION SHUTDOWN
+# SAFE TELEGRAM SHUTDOWN
 # ============================================================
 
 async def shutdown_application(
@@ -251,59 +275,76 @@ async def shutdown_application(
     application_started,
     application_initialized,
 ):
-    logger.info("Stopping NEXUS QUANTUM")
+
+    logger.info("Stopping NEXUS QUANTUM.")
 
     updater = application.updater
 
     if updater is not None:
+
         try:
+
             if updater.running or polling_started:
+
                 await updater.stop()
 
                 logger.info(
-                    "Telegram polling stopped"
+                    "Telegram polling stopped."
                 )
 
         except Exception:
+
             logger.exception(
-                "Error stopping Telegram polling"
+                "Error stopping Telegram polling."
             )
 
     try:
+
         if application.running or application_started:
+
             await application.stop()
 
             logger.info(
-                "Telegram application stopped"
+                "Telegram application stopped."
             )
 
     except Exception:
+
         logger.exception(
-            "Error stopping Telegram application"
+            "Error stopping Telegram application."
         )
 
     try:
+
         if application_initialized:
+
             await application.shutdown()
 
             logger.info(
-                "Telegram application shutdown completed"
+                "Telegram application shutdown completed."
             )
 
     except Exception:
+
         logger.exception(
-            "Error shutting down Telegram application"
+            "Error shutting down Telegram application."
         )
 
-    logger.info("NEXUS QUANTUM stopped")
+    logger.info("NEXUS QUANTUM stopped.")
 
 
 # ============================================================
-# MAIN ASYNC APPLICATION
+# ASYNC APPLICATION
 # ============================================================
 
 async def run_application():
+
     application = create_telegram_application()
+
+    if application is None:
+        raise RuntimeError(
+            "Telegram application creation failed."
+        )
 
     application_initialized = False
     application_started = False
@@ -320,31 +361,46 @@ async def run_application():
     )
 
     try:
+
+        # ----------------------------------------------------
+        # TELEGRAM INITIALIZATION
+        # ----------------------------------------------------
+
         logger.info(
-            "Initializing Telegram application"
+            "Initializing Telegram application."
         )
 
         await application.initialize()
+
         application_initialized = True
 
         logger.info(
-            "Telegram application initialized"
+            "Telegram application initialized."
         )
 
+        # ----------------------------------------------------
+        # TELEGRAM START
+        # ----------------------------------------------------
+
         await application.start()
+
         application_started = True
 
         logger.info(
-            "Telegram application started"
+            "Telegram application started."
         )
 
         if application.updater is None:
             raise RuntimeError(
-                "Telegram updater is unavailable"
+                "Telegram updater is unavailable."
             )
 
+        # ----------------------------------------------------
+        # TELEGRAM POLLING
+        # ----------------------------------------------------
+
         logger.info(
-            "Starting Telegram polling"
+            "Starting Telegram polling."
         )
 
         await application.updater.start_polling(
@@ -355,17 +411,20 @@ async def run_application():
         polling_started = True
 
         logger.info(
-            "Telegram interface started successfully"
+            "Telegram polling started successfully."
         )
 
-        # Avvia il monitoraggio dei wallet.
+        # ----------------------------------------------------
+        # WALLET MONITOR
+        # ----------------------------------------------------
+
         monitor_task = asyncio.create_task(
             wallet_monitor_loop(stop_event),
-            name="solana-wallet-monitor",
+            name="nexus-wallet-monitor",
         )
 
         logger.info(
-            "NEXUS QUANTUM is running"
+            "NEXUS QUANTUM is running."
         )
 
         logger.info(
@@ -377,7 +436,7 @@ async def run_application():
         )
 
         logger.info(
-            "PAPER trade execution: NOT CONNECTED"
+            "PAPER execution: NOT CONNECTED"
         )
 
         logger.info(
@@ -387,21 +446,33 @@ async def run_application():
         await stop_event.wait()
 
     finally:
+
         stop_event.set()
 
+        # ----------------------------------------------------
+        # STOP MONITOR
+        # ----------------------------------------------------
+
         if monitor_task is not None:
+
             monitor_task.cancel()
 
             try:
+
                 await monitor_task
 
             except asyncio.CancelledError:
                 pass
 
             except Exception:
+
                 logger.exception(
-                    "Error stopping wallet monitor task"
+                    "Error stopping wallet monitor."
                 )
+
+        # ----------------------------------------------------
+        # STOP TELEGRAM
+        # ----------------------------------------------------
 
         await shutdown_application(
             application=application,
@@ -416,7 +487,9 @@ async def run_application():
 # ============================================================
 
 def main():
+
     try:
+
         startup_checks()
 
         initialize_system()
@@ -426,20 +499,23 @@ def main():
         )
 
     except KeyboardInterrupt:
+
         logger.info(
-            "Shutdown requested by user"
+            "Shutdown requested by user."
         )
 
     except Exception:
+
         logger.exception(
-            "Fatal startup or runtime error"
+            "Fatal startup or runtime error."
         )
 
         raise
 
     finally:
+
         logger.info(
-            "NEXUS QUANTUM process finished"
+            "NEXUS QUANTUM process finished."
         )
 
 
