@@ -24,6 +24,8 @@ from database import (
     utc_now,
 )
 
+from market_data import validate_token_address
+
 logger = logging.getLogger(__name__)
 
 
@@ -42,6 +44,9 @@ def verify_paper_mode():
 
 
 def _valid_price(price):
+    if isinstance(price, bool):
+        return False
+
     try:
         price = float(price)
     except (TypeError, ValueError, OverflowError):
@@ -51,6 +56,9 @@ def _valid_price(price):
 
 
 def _valid_amount(amount):
+    if isinstance(amount, bool):
+        return False
+
     try:
         amount = float(amount)
     except (TypeError, ValueError, OverflowError):
@@ -59,16 +67,89 @@ def _valid_amount(amount):
     return math.isfinite(amount) and amount > 0
 
 
+def _config_number(value, name):
+    if isinstance(value, bool):
+        raise RuntimeError(f"Invalid {name} configuration.")
+
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        raise RuntimeError(f"Invalid {name} configuration.")
+
+    if not math.isfinite(number):
+        raise RuntimeError(f"Invalid {name} configuration.")
+
+    return number
+
+
 def _validate_execution_config():
-    if not math.isfinite(DEFAULT_FEE_BPS) or DEFAULT_FEE_BPS < 0:
+    fee_bps = _config_number(
+        DEFAULT_FEE_BPS,
+        "fee",
+    )
+
+    slippage_bps = _config_number(
+        DEFAULT_SLIPPAGE_BPS,
+        "slippage",
+    )
+
+    if fee_bps < 0 or fee_bps >= 10000:
         raise RuntimeError("Invalid fee configuration.")
 
-    if (
-        not math.isfinite(DEFAULT_SLIPPAGE_BPS)
-        or DEFAULT_SLIPPAGE_BPS < 0
-        or DEFAULT_SLIPPAGE_BPS >= 10000
-    ):
+    if slippage_bps < 0 or slippage_bps >= 10000:
         raise RuntimeError("Invalid slippage configuration.")
+
+    if not isinstance(SIMULATE_FEES, bool):
+        raise RuntimeError("SIMULATE_FEES must be boolean.")
+
+    if not isinstance(SIMULATE_SLIPPAGE, bool):
+        raise RuntimeError("SIMULATE_SLIPPAGE must be boolean.")
+
+    return fee_bps, slippage_bps
+
+
+def _valid_limits():
+    limits = {
+        "trade_amount": TRADE_AMOUNT_USD,
+        "max_positions": MAX_OPEN_POSITIONS,
+        "max_portfolio_exposure": MAX_PORTFOLIO_EXPOSURE_USD,
+        "max_token_exposure": MAX_TOKEN_EXPOSURE_USD,
+    }
+
+    trade_amount = _config_number(
+        limits["trade_amount"],
+        "trade amount",
+    )
+
+    portfolio_limit = _config_number(
+        limits["max_portfolio_exposure"],
+        "portfolio exposure",
+    )
+
+    token_limit = _config_number(
+        limits["max_token_exposure"],
+        "token exposure",
+    )
+
+    if (
+        isinstance(limits["max_positions"], bool)
+        or not isinstance(limits["max_positions"], int)
+        or limits["max_positions"] <= 0
+    ):
+        raise RuntimeError("Invalid maximum positions configuration.")
+
+    if trade_amount <= 0:
+        raise RuntimeError("Invalid trade amount configuration.")
+
+    if portfolio_limit <= 0 or token_limit <= 0:
+        raise RuntimeError("Invalid exposure configuration.")
+
+    if trade_amount > token_limit:
+        raise RuntimeError(
+            "Trade amount exceeds maximum token exposure."
+        )
+
+    return trade_amount, portfolio_limit, token_limit
 
 
 # ============================================================
@@ -79,25 +160,25 @@ def calculate_fee(amount_usd):
     if not _valid_amount(amount_usd):
         raise ValueError("Invalid fee calculation amount.")
 
-    _validate_execution_config()
+    fee_bps, _ = _validate_execution_config()
 
     if not SIMULATE_FEES:
         return 0.0
 
-    return float(amount_usd) * DEFAULT_FEE_BPS / 10000.0
+    return float(amount_usd) * fee_bps / 10000.0
 
 
 def calculate_buy_price(market_price):
     if not _valid_price(market_price):
         raise ValueError("Invalid market price.")
 
-    _validate_execution_config()
+    _, slippage_bps = _validate_execution_config()
 
     if not SIMULATE_SLIPPAGE:
         return float(market_price)
 
     return float(market_price) * (
-        1 + DEFAULT_SLIPPAGE_BPS / 10000.0
+        1 + slippage_bps / 10000.0
     )
 
 
@@ -105,13 +186,13 @@ def calculate_sell_price(market_price):
     if not _valid_price(market_price):
         raise ValueError("Invalid market price.")
 
-    _validate_execution_config()
+    _, slippage_bps = _validate_execution_config()
 
     if not SIMULATE_SLIPPAGE:
         return float(market_price)
 
     execution_price = float(market_price) * (
-        1 - DEFAULT_SLIPPAGE_BPS / 10000.0
+        1 - slippage_bps / 10000.0
     )
 
     if not _valid_price(execution_price):
@@ -125,6 +206,11 @@ def calculate_sell_price(market_price):
 # ============================================================
 
 def get_open_position(token_address):
+    if not isinstance(token_address, str):
+        return None
+
+    token_address = token_address.strip()
+
     if not token_address:
         return None
 
@@ -174,7 +260,7 @@ def open_position(
 ):
     verify_paper_mode()
 
-    if not isinstance(token_address, str) or not token_address.strip():
+    if not isinstance(token_address, str):
         return {
             "success": False,
             "reason": "INVALID_TOKEN_ADDRESS",
@@ -182,11 +268,40 @@ def open_position(
 
     token_address = token_address.strip()
 
+    if not validate_token_address(token_address):
+        return {
+            "success": False,
+            "reason": "INVALID_TOKEN_ADDRESS",
+        }
+
     if not _valid_price(market_price):
         return {
             "success": False,
             "reason": "INVALID_MARKET_PRICE",
         }
+
+    market_price = float(market_price)
+
+    if symbol is not None:
+        if not isinstance(symbol, str):
+            return {
+                "success": False,
+                "reason": "INVALID_SYMBOL",
+            }
+
+        symbol = symbol.strip()[:32] or None
+
+    if trader_username is not None:
+        if not isinstance(trader_username, str):
+            return {
+                "success": False,
+                "reason": "INVALID_TRADER_USERNAME",
+            }
+
+        trader_username = trader_username.strip().lstrip("@").lower()
+
+        if not trader_username:
+            trader_username = None
 
     if transaction_signature is not None:
         if not isinstance(transaction_signature, str):
@@ -203,8 +318,10 @@ def open_position(
                 "reason": "INVALID_TRANSACTION_SIGNATURE",
             }
 
+    trade_amount, portfolio_limit, token_limit = _valid_limits()
+
     amount = (
-        TRADE_AMOUNT_USD
+        trade_amount
         if amount_usd is None
         else amount_usd
     )
@@ -219,7 +336,7 @@ def open_position(
 
     if not math.isclose(
         amount,
-        TRADE_AMOUNT_USD,
+        trade_amount,
         rel_tol=0,
         abs_tol=0.000001,
     ):
@@ -228,7 +345,7 @@ def open_position(
             "reason": "TRADE_AMOUNT_MUST_BE_FIXED",
         }
 
-    if amount > MAX_TOKEN_EXPOSURE_USD:
+    if amount > token_limit:
         return {
             "success": False,
             "reason": "TOKEN_EXPOSURE_LIMIT",
@@ -270,6 +387,12 @@ def open_position(
 
             cash_balance = float(account["cash_balance"])
 
+            if not math.isfinite(cash_balance):
+                return {
+                    "success": False,
+                    "reason": "INVALID_VIRTUAL_BALANCE",
+                }
+
             if cash_balance + 0.00000001 < total_cost:
                 return {
                     "success": False,
@@ -296,9 +419,15 @@ def open_position(
 
             exposure = float(exposure_row["total"])
 
+            if not math.isfinite(exposure):
+                return {
+                    "success": False,
+                    "reason": "INVALID_PORTFOLIO_EXPOSURE",
+                }
+
             if (
                 exposure + amount
-                > MAX_PORTFOLIO_EXPOSURE_USD + 0.000001
+                > portfolio_limit + 0.000001
             ):
                 return {
                     "success": False,
@@ -309,6 +438,7 @@ def open_position(
                 SELECT status
                 FROM positions
                 WHERE token_address = ?
+                LIMIT 1
             """, (token_address,)).fetchone()
 
             if existing and existing["status"] == "OPEN":
@@ -349,7 +479,7 @@ def open_position(
                     execution_price,
                     amount,
                     entry_fee,
-                    float(market_price),
+                    market_price,
                     now,
                     token_address,
                 ))
@@ -376,9 +506,11 @@ def open_position(
                     execution_price,
                     amount,
                     entry_fee,
-                    float(market_price),
+                    market_price,
                     now,
                 ))
+
+            _, slippage_bps = _validate_execution_config()
 
             con.execute("""
                 INSERT INTO trades (
@@ -405,7 +537,7 @@ def open_position(
                 execution_price,
                 amount,
                 entry_fee,
-                DEFAULT_SLIPPAGE_BPS if SIMULATE_SLIPPAGE else 0,
+                slippage_bps if SIMULATE_SLIPPAGE else 0,
                 trader_username,
                 transaction_signature,
                 now,
@@ -425,7 +557,7 @@ def open_position(
             "token_address": token_address,
             "symbol": symbol,
             "quantity": quantity,
-            "market_price": float(market_price),
+            "market_price": market_price,
             "execution_price": execution_price,
             "amount_usd": amount,
             "fee_usd": entry_fee,
@@ -445,10 +577,15 @@ def open_position(
 def update_position_price(token_address, market_price):
     verify_paper_mode()
 
+    if not isinstance(token_address, str):
+        return False
+
+    token_address = token_address.strip()
+
     if not token_address or not _valid_price(market_price):
         return False
 
-    now = utc_now()
+    market_price = float(market_price)
 
     with database_transaction() as con:
 
@@ -485,7 +622,7 @@ def update_position_price(token_address, market_price):
             WHERE token_address = ?
               AND status = 'OPEN'
         """, (
-            float(market_price),
+            market_price,
             estimated_pnl,
             token_address,
         ))
@@ -504,7 +641,15 @@ def close_position(
 ):
     verify_paper_mode()
 
-    if not isinstance(token_address, str) or not token_address.strip():
+    if not isinstance(token_address, str):
+        return {
+            "success": False,
+            "reason": "INVALID_TOKEN_ADDRESS",
+        }
+
+    token_address = token_address.strip()
+
+    if not validate_token_address(token_address):
         return {
             "success": False,
             "reason": "INVALID_TOKEN_ADDRESS",
@@ -515,6 +660,12 @@ def close_position(
             "success": False,
             "reason": "INVALID_MARKET_PRICE",
         }
+
+    if not isinstance(reason, str) or not reason.strip():
+        reason = "SIGNAL"
+
+    market_price = float(market_price)
+    reason = reason.strip()[:100]
 
     execution_price = calculate_sell_price(market_price)
 
@@ -529,6 +680,7 @@ def close_position(
                 FROM positions
                 WHERE token_address = ?
                   AND status = 'OPEN'
+                LIMIT 1
             """, (token_address,)).fetchone()
 
             if position is None:
@@ -541,6 +693,19 @@ def close_position(
             invested = float(position["invested_usd"])
             entry_fee = float(position["entry_fee"])
 
+            if (
+                not math.isfinite(quantity)
+                or quantity <= 0
+                or not math.isfinite(invested)
+                or invested <= 0
+                or not math.isfinite(entry_fee)
+                or entry_fee < 0
+            ):
+                return {
+                    "success": False,
+                    "reason": "INVALID_POSITION_DATA",
+                }
+
             gross_proceeds = quantity * execution_price
             exit_fee = calculate_fee(gross_proceeds)
             net_proceeds = gross_proceeds - exit_fee
@@ -550,6 +715,17 @@ def close_position(
                 - invested
                 - entry_fee
             )
+
+            if (
+                not math.isfinite(gross_proceeds)
+                or not math.isfinite(net_proceeds)
+                or not math.isfinite(realized_pnl)
+                or net_proceeds < 0
+            ):
+                return {
+                    "success": False,
+                    "reason": "INVALID_SELL_CALCULATION",
+                }
 
             con.execute("""
                 UPDATE paper_account
@@ -574,141 +750,4 @@ def close_position(
                 WHERE token_address = ?
                   AND status = 'OPEN'
             """, (
-                float(market_price),
-                now,
-                token_address,
-            ))
-
-            con.execute("""
-                INSERT INTO trades (
-                    trade_id,
-                    token_address,
-                    symbol,
-                    side,
-                    quantity,
-                    price,
-                    amount_usd,
-                    fee_usd,
-                    slippage_bps,
-                    realized_pnl,
-                    trader_username,
-                    transaction_signature,
-                    created_at
-                )
-                VALUES (?, ?, ?, 'SELL', ?, ?, ?, ?, ?, ?, NULL, NULL, ?)
-            """, (
-                trade_id,
-                token_address,
-                position["symbol"],
-                quantity,
-                execution_price,
-                gross_proceeds,
-                exit_fee,
-                DEFAULT_SLIPPAGE_BPS if SIMULATE_SLIPPAGE else 0,
-                realized_pnl,
-                now,
-            ))
-
-        logger.info(
-            "PAPER SELL: %s | PnL %.4f USD | reason %s",
-            position["symbol"] or token_address,
-            realized_pnl,
-            reason,
-        )
-
-        return {
-            "success": True,
-            "side": "SELL",
-            "trade_id": trade_id,
-            "token_address": token_address,
-            "symbol": position["symbol"],
-            "quantity": quantity,
-            "market_price": float(market_price),
-            "execution_price": execution_price,
-            "gross_proceeds_usd": gross_proceeds,
-            "exit_fee_usd": exit_fee,
-            "net_proceeds_usd": net_proceeds,
-            "entry_fee_usd": entry_fee,
-            "realized_pnl_usd": realized_pnl,
-            "reason": reason,
-        }
-
-    except Exception:
-        logger.exception("Failed to close PAPER position.")
-        raise
-
-
-# ============================================================
-# PORTFOLIO SUMMARY
-# ============================================================
-
-def get_portfolio_summary():
-    verify_paper_mode()
-
-    account = get_account()
-
-    if account is None:
-        raise RuntimeError("Paper account is not initialized.")
-
-    positions = get_open_positions()
-
-    cash = float(account["cash_balance"])
-    initial_capital = float(account["initial_capital"])
-    realized_pnl = float(account["realized_pnl"])
-
-    market_value = 0.0
-    unrealized_pnl = 0.0
-    exposure = 0.0
-
-    for position in positions:
-
-        quantity = float(position["quantity"])
-        current_price = float(position["current_price"])
-        invested = float(position["invested_usd"])
-        entry_fee = float(position["entry_fee"])
-
-        estimated_sell_price = calculate_sell_price(
-            current_price
-        )
-
-        gross_value = quantity * estimated_sell_price
-        estimated_exit_fee = calculate_fee(gross_value)
-
-        net_value = gross_value - estimated_exit_fee
-
-        market_value += net_value
-        exposure += invested
-
-        unrealized_pnl += (
-            net_value
-            - invested
-            - entry_fee
-        )
-
-    equity = cash + market_value
-    total_pnl = equity - initial_capital
-
-    open_count = len(positions)
-
-    return {
-        "mode": "PAPER",
-
-        "initial_capital_usd": initial_capital,
-        "cash_balance_usd": cash,
-        "open_positions": open_count,
-        "open_exposure_usd": exposure,
-        "market_value_after_estimated_exit_costs_usd": market_value,
-        "realized_pnl_usd": realized_pnl,
-        "unrealized_pnl_usd": unrealized_pnl,
-        "total_pnl_usd": total_pnl,
-        "equity_usd": equity,
-
-        # Compatibility aliases for telegram_bot.py
-        "initial_capital": initial_capital,
-        "cash_balance": cash,
-        "open_exposure": exposure,
-        "positions_value": market_value,
-        "equity": equity,
-        "total_pnl": total_pnl,
-            }
-                    
+  
