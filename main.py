@@ -11,10 +11,12 @@ from config import (
 )
 
 from database import initialize_database
+
 from trader_registry import (
     initialize_trader_registry,
     get_registry_status,
 )
+
 from telegram_bot import create_telegram_application
 
 
@@ -51,6 +53,7 @@ def startup_checks():
 
     logger.info("Trading mode: PAPER")
     logger.info("Real trading: DISABLED")
+    logger.info("Solana automatic monitoring: NOT IMPLEMENTED")
 
 
 def initialize_system():
@@ -84,30 +87,50 @@ def initialize_system():
         registry["unverified_wallets"],
     )
 
+    logger.info(
+        "Monitoring ready: %s",
+        registry.get("ready_for_monitoring", 0),
+    )
+
 
 async def run_application():
     application = create_telegram_application()
 
-    logger.info("Initializing Telegram application")
-
-    await application.initialize()
-    await application.start()
-
-    if application.updater is None:
-        raise RuntimeError(
-            "Telegram updater is unavailable"
-        )
-
-    logger.info("Starting Telegram polling")
-
-    await application.updater.start_polling(
-        drop_pending_updates=True,
-        allowed_updates=["message"],
-    )
-
-    logger.info("NEXUS QUANTUM started successfully")
+    initialized = False
+    started = False
+    polling_started = False
 
     try:
+        logger.info("Initializing Telegram application")
+
+        await application.initialize()
+        initialized = True
+
+        await application.start()
+        started = True
+
+        if application.updater is None:
+            raise RuntimeError(
+                "Telegram updater is unavailable"
+            )
+
+        logger.info("Starting Telegram polling")
+
+        await application.updater.start_polling(
+            drop_pending_updates=True,
+            allowed_updates=["message"],
+        )
+
+        polling_started = True
+
+        logger.info(
+            "Telegram interface started successfully"
+        )
+
+        logger.warning(
+            "Automatic Solana trader monitoring is NOT active"
+        )
+
         stop_event = asyncio.Event()
         loop = asyncio.get_running_loop()
 
@@ -117,19 +140,46 @@ async def run_application():
                     sig,
                     stop_event.set,
                 )
-            except NotImplementedError:
-                pass
+            except (
+                NotImplementedError,
+                RuntimeError,
+                ValueError,
+            ):
+                logger.debug(
+                    "Signal handler unavailable for %s",
+                    sig,
+                )
+
+        logger.info("NEXUS QUANTUM is waiting for commands")
 
         await stop_event.wait()
 
     finally:
         logger.info("Stopping NEXUS QUANTUM")
 
-        if application.updater.running:
-            await application.updater.stop()
+        if polling_started and application.updater is not None:
+            try:
+                await application.updater.stop()
+            except Exception:
+                logger.exception(
+                    "Error stopping Telegram polling"
+                )
 
-        await application.stop()
-        await application.shutdown()
+        if started:
+            try:
+                await application.stop()
+            except Exception:
+                logger.exception(
+                    "Error stopping Telegram application"
+                )
+
+        if initialized:
+            try:
+                await application.shutdown()
+            except Exception:
+                logger.exception(
+                    "Error shutting down Telegram application"
+                )
 
         logger.info("Application stopped")
 
@@ -137,12 +187,13 @@ async def run_application():
 def main():
     try:
         startup_checks()
+
         initialize_system()
 
         asyncio.run(run_application())
 
     except KeyboardInterrupt:
-        logger.info("Shutdown requested")
+        logger.info("Shutdown requested by user")
 
     except Exception:
         logger.exception(
@@ -153,4 +204,4 @@ def main():
 
 if __name__ == "__main__":
     main()
-      
+            
