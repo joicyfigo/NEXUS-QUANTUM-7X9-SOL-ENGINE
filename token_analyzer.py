@@ -4,8 +4,6 @@ import logging
 import math
 import time
 
-import config
-
 from config import (
     MIN_TOKEN_SCORE,
     MIN_LIQUIDITY_USD,
@@ -16,22 +14,21 @@ from config import (
     REJECT_FREEZE_AUTHORITY,
     REJECT_SUSPICIOUS_WALLETS,
     REQUIRE_LIQUIDITY_LOCK,
+    MAX_MARKET_DATA_AGE_SECONDS,
 )
 
 from database import save_token_analysis
+
+from market_data import validate_token_address
+
 from security_checker import evaluate_security
+
 
 logger = logging.getLogger(__name__)
 
-MAX_MARKET_DATA_AGE_SECONDS = getattr(
-    config,
-    "MARKET_DATA_MAX_AGE_SECONDS",
-    60,
-)
-
 
 # ============================================================
-# VALIDATION
+# VALIDATION HELPERS
 # ============================================================
 
 def safe_number(value, default=None):
@@ -51,7 +48,10 @@ def safe_number(value, default=None):
 
 
 def clamp(value, minimum=0.0, maximum=100.0):
-    return max(minimum, min(maximum, value))
+    return max(
+        minimum,
+        min(maximum, value),
+    )
 
 
 def normalize_boolean(value):
@@ -64,7 +64,24 @@ def normalize_boolean(value):
     return None
 
 
+def validate_percentage(value):
+    number = safe_number(value)
+
+    if number is None:
+        return None
+
+    if not 0 <= number <= 100:
+        return None
+
+    return number
+
+
+# ============================================================
+# INPUT VALIDATION
+# ============================================================
+
 def validate_analysis_data(market_data, security_data):
+
     if not isinstance(market_data, dict):
         return False, "INVALID_MARKET_DATA"
 
@@ -92,24 +109,57 @@ def validate_analysis_data(market_data, security_data):
 
     for field in required_market_fields:
         if field not in market_data:
-            return False, f"MISSING_MARKET_FIELD_{field.upper()}"
+            return False, (
+                f"MISSING_MARKET_FIELD_{field.upper()}"
+            )
 
     for field in required_security_fields:
         if field not in security_data:
-            return False, f"MISSING_SECURITY_FIELD_{field.upper()}"
+            return False, (
+                f"MISSING_SECURITY_FIELD_{field.upper()}"
+            )
 
     token_address = market_data.get("token_address")
 
-    if not isinstance(token_address, str) or not token_address.strip():
+    if not isinstance(token_address, str):
         return False, "INVALID_TOKEN_ADDRESS"
+
+    token_address = token_address.strip()
+
+    if not validate_token_address(token_address):
+        return False, "INVALID_SOLANA_TOKEN_ADDRESS"
 
     if security_data.get("token_address") != token_address:
         return False, "TOKEN_ADDRESS_MISMATCH"
 
-    price = safe_number(market_data.get("price_usd"))
-    liquidity = safe_number(market_data.get("liquidity_usd"))
-    volume = safe_number(market_data.get("volume_5m_usd"))
-    fetched_at = safe_number(market_data.get("fetched_at"))
+    # --------------------------------------------------------
+    # NETWORK VALIDATION
+    # --------------------------------------------------------
+
+    network = market_data.get("network")
+
+    if network is not None and network != "SOLANA":
+        return False, "INVALID_MARKET_NETWORK"
+
+    # --------------------------------------------------------
+    # MARKET DATA VALIDATION
+    # --------------------------------------------------------
+
+    price = safe_number(
+        market_data.get("price_usd")
+    )
+
+    liquidity = safe_number(
+        market_data.get("liquidity_usd")
+    )
+
+    volume = safe_number(
+        market_data.get("volume_5m_usd")
+    )
+
+    fetched_at = safe_number(
+        market_data.get("fetched_at")
+    )
 
     if price is None or price <= 0:
         return False, "INVALID_TOKEN_PRICE"
@@ -131,17 +181,36 @@ def validate_analysis_data(market_data, security_data):
     if age > MAX_MARKET_DATA_AGE_SECONDS:
         return False, "MARKET_DATA_STALE"
 
+    # --------------------------------------------------------
+    # SECURITY DATA VALIDATION
+    # --------------------------------------------------------
+
     if security_data.get("data_complete") is not True:
         return False, "SECURITY_DATA_INCOMPLETE"
+
+    top10 = validate_percentage(
+        security_data.get("top10_holder_percent")
+    )
+
+    largest = validate_percentage(
+        security_data.get("largest_holder_percent")
+    )
+
+    if top10 is None:
+        return False, "INVALID_TOP10_HOLDER_DATA"
+
+    if largest is None:
+        return False, "INVALID_LARGEST_HOLDER_DATA"
 
     return True, "VALID"
 
 
 # ============================================================
-# CRITICAL RISKS
+# CRITICAL RISK CHECKS
 # ============================================================
 
 def check_critical_risks(market_data, security_data):
+
     risks = []
 
     mint_authority = normalize_boolean(
@@ -160,17 +229,53 @@ def check_critical_risks(market_data, security_data):
         security_data.get("liquidity_locked")
     )
 
-    if REJECT_MINT_AUTHORITY and mint_authority is not False:
-        risks.append("MINT_AUTHORITY_ACTIVE_OR_UNKNOWN")
+    # --------------------------------------------------------
+    # AUTHORITIES
+    # --------------------------------------------------------
 
-    if REJECT_FREEZE_AUTHORITY and freeze_authority is not False:
-        risks.append("FREEZE_AUTHORITY_ACTIVE_OR_UNKNOWN")
+    if (
+        REJECT_MINT_AUTHORITY
+        and mint_authority is not False
+    ):
+        risks.append(
+            "MINT_AUTHORITY_ACTIVE_OR_UNKNOWN"
+        )
 
-    if REJECT_SUSPICIOUS_WALLETS and suspicious_wallets is not False:
-        risks.append("SUSPICIOUS_WALLETS_ACTIVE_OR_UNKNOWN")
+    if (
+        REJECT_FREEZE_AUTHORITY
+        and freeze_authority is not False
+    ):
+        risks.append(
+            "FREEZE_AUTHORITY_ACTIVE_OR_UNKNOWN"
+        )
 
-    if REQUIRE_LIQUIDITY_LOCK and liquidity_locked is not True:
-        risks.append("LIQUIDITY_NOT_VERIFIED_AS_LOCKED")
+    # --------------------------------------------------------
+    # SUSPICIOUS WALLETS
+    # --------------------------------------------------------
+
+    if (
+        REJECT_SUSPICIOUS_WALLETS
+        and suspicious_wallets is not False
+    ):
+        risks.append(
+            "SUSPICIOUS_WALLETS_ACTIVE_OR_UNKNOWN"
+        )
+
+    # --------------------------------------------------------
+    # LIQUIDITY LOCK
+    # --------------------------------------------------------
+
+    if (
+        REQUIRE_LIQUIDITY_LOCK
+        and liquidity_locked is not True
+    ):
+        risks.append(
+            "LIQUIDITY_NOT_VERIFIED_AS_LOCKED"
+        )
+
+    # --------------------------------------------------------
+    # MARKET LIQUIDITY AND VOLUME
+    # --------------------------------------------------------
 
     liquidity = safe_number(
         market_data.get("liquidity_usd")
@@ -180,43 +285,71 @@ def check_critical_risks(market_data, security_data):
         market_data.get("volume_5m_usd")
     )
 
-    top10 = safe_number(
+    if (
+        liquidity is None
+        or liquidity < MIN_LIQUIDITY_USD
+    ):
+        risks.append(
+            "INSUFFICIENT_LIQUIDITY"
+        )
+
+    if (
+        volume is None
+        or volume < MIN_VOLUME_5M_USD
+    ):
+        risks.append(
+            "INSUFFICIENT_VOLUME"
+        )
+
+    # --------------------------------------------------------
+    # HOLDER CONCENTRATION
+    # --------------------------------------------------------
+
+    top10 = validate_percentage(
         security_data.get("top10_holder_percent")
     )
 
-    largest = safe_number(
+    largest = validate_percentage(
         security_data.get("largest_holder_percent")
     )
 
-    if liquidity is None or liquidity < MIN_LIQUIDITY_USD:
-        risks.append("INSUFFICIENT_LIQUIDITY")
+    if top10 is None:
+        risks.append(
+            "INVALID_TOP10_HOLDER_DATA"
+        )
 
-    if volume is None or volume < MIN_VOLUME_5M_USD:
-        risks.append("INSUFFICIENT_VOLUME")
-
-    if top10 is None or not 0 <= top10 <= 100:
-        risks.append("INVALID_TOP10_HOLDER_DATA")
     elif top10 > MAX_TOP10_HOLDER_PERCENT:
-        risks.append("TOP10_HOLDER_CONCENTRATION")
+        risks.append(
+            "TOP10_HOLDER_CONCENTRATION"
+        )
 
-    if largest is None or not 0 <= largest <= 100:
-        risks.append("INVALID_LARGEST_HOLDER_DATA")
+    if largest is None:
+        risks.append(
+            "INVALID_LARGEST_HOLDER_DATA"
+        )
+
     elif largest > MAX_SINGLE_HOLDER_PERCENT:
-        risks.append("LARGEST_HOLDER_CONCENTRATION")
+        risks.append(
+            "LARGEST_HOLDER_CONCENTRATION"
+        )
 
     return risks
 
 
 # ============================================================
-# MARKET SCORING
+# LIQUIDITY SCORING
 # ============================================================
 
 def score_liquidity(market_data):
+
     liquidity = safe_number(
         market_data.get("liquidity_usd")
     )
 
-    if liquidity is None or liquidity < MIN_LIQUIDITY_USD:
+    if (
+        liquidity is None
+        or liquidity < MIN_LIQUIDITY_USD
+    ):
         return 0.0
 
     if liquidity >= 500000:
@@ -234,12 +367,20 @@ def score_liquidity(market_data):
     return 40.0
 
 
+# ============================================================
+# VOLUME SCORING
+# ============================================================
+
 def score_volume(market_data):
+
     volume = safe_number(
         market_data.get("volume_5m_usd")
     )
 
-    if volume is None or volume < MIN_VOLUME_5M_USD:
+    if (
+        volume is None
+        or volume < MIN_VOLUME_5M_USD
+    ):
         return 0.0
 
     if volume >= 100000:
@@ -257,19 +398,21 @@ def score_volume(market_data):
     return 55.0
 
 
+# ============================================================
+# HOLDER SCORING
+# ============================================================
+
 def score_holders(security_data):
-    top10 = safe_number(
+
+    top10 = validate_percentage(
         security_data.get("top10_holder_percent")
     )
 
-    largest = safe_number(
+    largest = validate_percentage(
         security_data.get("largest_holder_percent")
     )
 
     if top10 is None or largest is None:
-        return 0.0
-
-    if not 0 <= top10 <= 100 or not 0 <= largest <= 100:
         return 0.0
 
     if (
@@ -278,8 +421,13 @@ def score_holders(security_data):
     ):
         return 0.0
 
-    top10_score = clamp(100 - top10 * 2.0)
-    largest_score = clamp(100 - largest * 4.0)
+    top10_score = clamp(
+        100 - top10 * 2.0
+    )
+
+    largest_score = clamp(
+        100 - largest * 4.0
+    )
 
     return (
         top10_score * 0.65
@@ -287,7 +435,12 @@ def score_holders(security_data):
     )
 
 
+# ============================================================
+# MARKET ACTIVITY SCORING
+# ============================================================
+
 def score_market_activity(market_data):
+
     buys = safe_number(
         market_data.get("buys_5m")
     )
@@ -307,10 +460,17 @@ def score_market_activity(market_data):
     if total <= 0:
         return 0.0
 
-    return clamp((buys / total) * 100)
+    return clamp(
+        (buys / total) * 100
+    )
 
+
+# ============================================================
+# DATA QUALITY SCORING
+# ============================================================
 
 def score_data_quality(market_data, security_data):
+
     required_market = (
         "price_usd",
         "liquidity_usd",
@@ -324,7 +484,10 @@ def score_data_quality(market_data, security_data):
     valid_count = 0
 
     for field in required_market:
-        value = safe_number(market_data.get(field))
+
+        value = safe_number(
+            market_data.get(field)
+        )
 
         if value is not None and value >= 0:
             valid_count += 1
@@ -346,21 +509,34 @@ def score_data_quality(market_data, security_data):
 
 
 # ============================================================
-# TOTAL SCORE
+# TOTAL TOKEN SCORE
 # ============================================================
 
 def calculate_token_score(market_data, security_data):
-    liquidity_score = score_liquidity(market_data)
-    volume_score = score_volume(market_data)
-    holder_score = score_holders(security_data)
-    market_score = score_market_activity(market_data)
+
+    liquidity_score = score_liquidity(
+        market_data
+    )
+
+    volume_score = score_volume(
+        market_data
+    )
+
+    holder_score = score_holders(
+        security_data
+    )
+
+    market_score = score_market_activity(
+        market_data
+    )
+
     quality_score = score_data_quality(
         market_data,
         security_data,
     )
 
-    # Security score remains zero until all required
-    # security checks have a verified implementation.
+    # La sicurezza non riceve punti finché i controlli
+    # indipendenti non sono realmente implementati.
     security_score = 0.0
 
     total_score = (
@@ -377,13 +553,34 @@ def calculate_token_score(market_data, security_data):
             clamp(total_score),
             2,
         ),
+
         "components": {
-            "liquidity": round(liquidity_score, 2),
-            "volume": round(volume_score, 2),
-            "holders": round(holder_score, 2),
+            "liquidity": round(
+                liquidity_score,
+                2,
+            ),
+
+            "volume": round(
+                volume_score,
+                2,
+            ),
+
+            "holders": round(
+                holder_score,
+                2,
+            ),
+
             "security": security_score,
-            "market_activity": round(market_score, 2),
-            "data_quality": round(quality_score, 2),
+
+            "market_activity": round(
+                market_score,
+                2,
+            ),
+
+            "data_quality": round(
+                quality_score,
+                2,
+            ),
         },
     }
 
@@ -392,25 +589,35 @@ def calculate_token_score(market_data, security_data):
 # DATABASE PERSISTENCE
 # ============================================================
 
-def _save_analysis(token_address, score, decision, risk_level, result):
+def _save_analysis(
+    token_address,
+    score,
+    decision,
+    risk_level,
+    result,
+):
+
+    serialized = json.dumps(
+        result,
+        ensure_ascii=False,
+        allow_nan=False,
+    )
+
     save_token_analysis(
         token_address=token_address,
         score=score,
         decision=decision,
         risk_level=risk_level,
-        analysis_json=json.dumps(
-            result,
-            ensure_ascii=False,
-            allow_nan=False,
-        ),
+        analysis_json=serialized,
     )
 
 
 # ============================================================
-# FULL TOKEN ANALYSIS
+# TOKEN ANALYSIS
 # ============================================================
 
 def analyze_token(market_data, security_data):
+
     valid, validation_reason = validate_analysis_data(
         market_data,
         security_data,
@@ -422,17 +629,27 @@ def analyze_token(market_data, security_data):
         else None
     )
 
+    # --------------------------------------------------------
+    # INVALID INPUT
+    # --------------------------------------------------------
+
     if not valid:
+
         result = {
             "approved": False,
             "score": 0.0,
             "decision": "REJECT",
             "reason": validation_reason,
-            "critical_risks": [validation_reason],
+            "critical_risks": [
+                validation_reason
+            ],
             "token_address": token_address,
         }
 
-        if token_address:
+        if (
+            isinstance(token_address, str)
+            and validate_token_address(token_address)
+        ):
             try:
                 _save_analysis(
                     token_address,
@@ -441,6 +658,7 @@ def analyze_token(market_data, security_data):
                     "HIGH",
                     result,
                 )
+
             except Exception:
                 logger.exception(
                     "Unable to save rejected token analysis"
@@ -448,10 +666,18 @@ def analyze_token(market_data, security_data):
 
         return result
 
+    # --------------------------------------------------------
+    # CRITICAL RISKS
+    # --------------------------------------------------------
+
     critical_risks = check_critical_risks(
         market_data,
         security_data,
     )
+
+    # --------------------------------------------------------
+    # TOKEN SCORE
+    # --------------------------------------------------------
 
     score_result = calculate_token_score(
         market_data,
@@ -460,20 +686,51 @@ def analyze_token(market_data, security_data):
 
     score = score_result["total_score"]
 
-    # The security checker currently blocks automatic approval
-    # because LP lock and suspicious-wallet verification
-    # are not implemented.
-    security_decision = evaluate_security(
-        security_data
-    )
+    # --------------------------------------------------------
+    # SECURITY CHECK
+    # --------------------------------------------------------
 
-    if not security_decision.get("approved", False):
-        critical_risks.append(
-            security_decision.get(
-                "reason",
-                "SECURITY_APPROVAL_NOT_GRANTED",
-            )
+    try:
+        security_decision = evaluate_security(
+            security_data
         )
+
+    except Exception:
+        logger.exception(
+            "Security checker failed"
+        )
+
+        security_decision = {
+            "approved": False,
+            "reason": "SECURITY_CHECKER_ERROR",
+        }
+
+    if not isinstance(security_decision, dict):
+        security_decision = {
+            "approved": False,
+            "reason": "INVALID_SECURITY_CHECKER_RESPONSE",
+        }
+
+    if security_decision.get("approved") is not True:
+
+        security_reason = security_decision.get(
+            "reason",
+            "SECURITY_APPROVAL_NOT_GRANTED",
+        )
+
+        if not isinstance(security_reason, str):
+            security_reason = (
+                "SECURITY_APPROVAL_NOT_GRANTED"
+            )
+
+        if security_reason not in critical_risks:
+            critical_risks.append(
+                security_reason
+            )
+
+    # --------------------------------------------------------
+    # FINAL DECISION
+    # --------------------------------------------------------
 
     approved = (
         not critical_risks
@@ -481,26 +738,44 @@ def analyze_token(market_data, security_data):
         and security_decision.get("approved") is True
     )
 
-    decision = "APPROVE" if approved else "REJECT"
+    decision = (
+        "APPROVE"
+        if approved
+        else "REJECT"
+    )
 
     if approved:
         reason = "ALL_CHECKS_PASSED"
+
     elif critical_risks:
         reason = "CRITICAL_RISKS"
+
     else:
         reason = "SCORE_BELOW_THRESHOLD"
+
+    age = max(
+        0,
+        time.time() - market_data["fetched_at"],
+    )
 
     result = {
         "approved": approved,
         "score": score,
         "decision": decision,
         "reason": reason,
+
         "critical_risks": critical_risks,
+
         "components": score_result["components"],
+
         "token_address": token_address,
-        "security_reason": security_decision.get("reason"),
+
+        "security_reason": security_decision.get(
+            "reason"
+        ),
+
         "market_data_age_seconds": round(
-            max(0, time.time() - market_data["fetched_at"]),
+            age,
             2,
         ),
     }
@@ -510,6 +785,10 @@ def analyze_token(market_data, security_data):
         if critical_risks
         else "NORMAL"
     )
+
+    # --------------------------------------------------------
+    # PERSISTENCE
+    # --------------------------------------------------------
 
     try:
         _save_analysis(
@@ -537,4 +816,4 @@ def analyze_token(market_data, security_data):
         }
 
     return result
-        
+    
